@@ -174,6 +174,8 @@ def _check_data(
 def cli() -> None:
     """Evaluate trained event models."""
     logging.basicConfig(level=logging.INFO, format=LOGGING_FORMAT)
+    # Font subsetting while saving PDFs logs pages of INFO lines.
+    logging.getLogger("fontTools").setLevel(logging.WARNING)
 
 
 @cli.command()
