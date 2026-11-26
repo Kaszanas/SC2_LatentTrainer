@@ -3,19 +3,24 @@ Evaluate trained event models.
 
 Usage:
     uv run --extra cuda python -m latent_trainer.evaluation crosscheck --results output/hpo/event_v1/final_results.json
+    uv run --extra cuda python -m latent_trainer.evaluation test --results output/hpo/event_v1/final_results.json
+    uv run --extra cuda python -m latent_trainer.evaluation report --results output/hpo/event_v1/final_results.json
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import time
 from pathlib import Path
 
 import click
+import numpy as np
 import pandas as pd
 import torch
 from mlflow import MlflowClient
 
+from latent_trainer.evaluation.context import game_context
 from latent_trainer.evaluation.crosscheck import (
     compare,
     logged_validation,
@@ -25,7 +30,14 @@ from latent_trainer.evaluation.predict import (
     conditions,
     load_event_model,
     predict_event,
+    reconstruction_profile,
 )
+from latent_trainer.evaluation.report import (
+    DEFAULT_COHORT_MIN,
+    MAIN_CONDITIONS,
+    build_report,
+)
+from latent_trainer.evaluation.strata import per_seed
 from latent_trainer.features.data_utils import load_event_cache
 from latent_trainer.features.splits import SplitManifest
 from latent_trainer.features.type import EventDataBundle
@@ -35,9 +47,69 @@ from latent_trainer.settings import (
     LOGGING_FORMAT,
     OUTPUT_DIR,
 )
-from latent_trainer.tracking.mlflow_utils import file_sha256
+from latent_trainer.tracking.mlflow_utils import file_sha256, run_provenance
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_CUTOFFS_MIN: tuple[float, ...] = tuple(float(m) for m in range(2, 21))
+KEEP_COLUMNS = [
+    "replay_id",
+    "label",
+    "horizon_s",
+    "logit",
+    "p_win",
+    "recon_sq",
+    "recon_cells",
+    "kl",
+]
+
+
+def _test_dir(results: Path) -> Path:
+    """
+    Return the test evaluation directory of an experiment.
+
+    Parameters
+    ----------
+    results : Path
+        ``final_results.json`` of the experiment.
+
+    Returns
+    -------
+    Path
+        ``output/eval/<experiment>/test``.
+    """
+    return OUTPUT_DIR / "eval" / results.parent.name / "test"
+
+
+def _log_test_runs(client: MlflowClient, runs: list[dict], long: pd.DataFrame) -> None:
+    """
+    Log one ``test_eval_s<seed>`` MLflow run per model, next to its training run.
+
+    Parameters
+    ----------
+    client : MlflowClient
+        Client of the tracking store.
+    runs : list[dict]
+        Final runs (``seed``, ``run_id``, ``checkpoint``).
+    long : pd.DataFrame
+        Long test prediction table.
+    """
+    table = per_seed(long[long["condition"].isin(MAIN_CONDITIONS)], ["condition"])
+    for run in runs:
+        experiment_id = client.get_run(run["run_id"]).info.experiment_id
+        created = client.create_run(
+            experiment_id,
+            run_name=f"test_eval_s{run['seed']}",
+            tags={"stage": "test_eval", "source_run_id": run["run_id"]},
+        )
+        run_id = created.info.run_id
+        client.log_param(run_id, "checkpoint", run["checkpoint"])
+        for row in table[table["seed"] == run["seed"]].itertuples():
+            for metric in ("accuracy", "auc", "log_loss", "brier", "ece", "n"):
+                client.log_metric(
+                    run_id, f"test_{metric}_{row.condition}", getattr(row, metric)
+                )
+        client.set_terminated(run_id)
 
 
 def _load_runs(results: Path, seeds: tuple[int, ...]) -> list[dict]:
@@ -208,6 +280,195 @@ def crosscheck(
         click.echo(report.to_string(index=False))
     worst = report["z"].abs().max()
     click.echo(f"\nWorst |z|: {worst:.2f}  ({out_dir / 'crosscheck.csv'})")
+
+
+@cli.command()
+@click.option(
+    "--results",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    required=True,
+    help="final_results.json of the experiment.",
+)
+@click.option(
+    "--cache",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=DATA_DIR / "cached_dataset_events.pt",
+    show_default=True,
+)
+@click.option(
+    "--splits",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=DATA_DIR / "splits.json",
+    show_default=True,
+)
+@click.option(
+    "--metadata",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=OUTPUT_DIR / "eda" / "replay_metadata.parquet",
+    show_default=True,
+    help="EDA replay metadata (player identities and game length).",
+)
+@click.option(
+    "--cutoff",
+    "cutoffs",
+    type=float,
+    multiple=True,
+    default=DEFAULT_CUTOFFS_MIN,
+    show_default=True,
+    help="Fixed cutoffs in game minutes.",
+)
+@click.option("--cohort_min", type=float, default=DEFAULT_COHORT_MIN, show_default=True)
+@click.option("--n_boot", type=int, default=2000, show_default=True)
+@click.option("--no_mlflow", is_flag=True, help="Do not log test_eval runs.")
+@click.option("--force", is_flag=True, help="Overwrite an existing test evaluation.")
+def test(
+    results: Path,
+    cache: Path,
+    splits: Path,
+    metadata: Path,
+    cutoffs: tuple[float, ...],
+    cohort_min: float,
+    n_boot: int,
+    no_mlflow: bool,
+    force: bool,
+) -> None:
+    """
+    Evaluate every final model on the test split once, then write the report.
+
+    Parameters
+    ----------
+    results : Path
+        ``final_results.json`` of the experiment.
+    cache : Path
+        Events cache the models were trained on.
+    splits : Path
+        Split manifest of the cache.
+    metadata : Path
+        EDA replay metadata.
+    cutoffs : tuple[float, ...]
+        Fixed cutoffs in game minutes; must include ``cohort_min``.
+    cohort_min : float
+        Cohort cutoff of the readability curve.
+    n_boot : int
+        Bootstrap replicates.
+    no_mlflow : bool
+        Skip the MLflow ``test_eval`` runs.
+    force : bool
+        Overwrite an existing evaluation.
+
+    Raises
+    ------
+    click.ClickException
+        If the test split was already evaluated and ``force`` is not set.
+    click.BadParameter
+        If ``cohort_min`` is not one of the cutoffs.
+    """
+    out_dir = _test_dir(results)
+    predictions_path = out_dir / "predictions.parquet"
+    if predictions_path.exists() and not force:
+        raise click.ClickException(
+            f"{predictions_path} exists: the test split is evaluated once. "
+            "Use the report command to rebuild tables, or --force to redo."
+        )
+    if cohort_min not in cutoffs:
+        raise click.BadParameter(
+            "must be one of the cutoffs", param_hint="--cohort_min"
+        )
+
+    bundle = load_event_cache(cache)
+    _check_data(results, cache, splits, bundle)
+    manifest = SplitManifest.load(splits)
+    context = game_context("test", bundle, manifest, pd.read_parquet(metadata))
+    info = json.loads(results.read_text())
+    runs = info["runs"]
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    frames, profiles = [], []
+    for run in runs:
+        model = load_event_model(run["checkpoint"], device)
+        for condition in conditions(sorted(cutoffs)):
+            frame = predict_event(
+                model, bundle.test, bundle.split_ids["test"], condition, device
+            )
+            crop_min = np.nan if condition.crop_s is None else condition.crop_s / 60
+            frames.append(
+                frame[KEEP_COLUMNS].assign(
+                    seed=run["seed"], condition=condition.name, crop_min=crop_min
+                )
+            )
+        profiles.append(
+            reconstruction_profile(model, bundle.test, device).assign(seed=run["seed"])
+        )
+        logger.info("seed %d: test split evaluated", run["seed"])
+        del model
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
+    long = pd.concat(frames, ignore_index=True).merge(
+        context, on="replay_id", how="left", validate="many_to_one"
+    )
+    profile = pd.concat(profiles, ignore_index=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    long.to_parquet(predictions_path, index=False)
+    profile.to_parquet(out_dir / "reconstruction_profile.parquet", index=False)
+    context.to_parquet(out_dir / "context.parquet", index=False)
+
+    provenance = run_provenance(0, bundle.splits_sha256, file_sha256(cache), cache)
+    run_info = {
+        "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "git_commit": provenance["prov_git_commit"],
+        "git_dirty": provenance["prov_git_dirty"],
+        "cache_sha256": provenance["prov_cache_sha256"],
+        "splits_sha256": bundle.splits_sha256,
+        "served_seed": info["served"]["seed"],
+        "runs": runs,
+        "cutoffs_min": sorted(cutoffs),
+        "n_test_games": len(context),
+    }
+    (out_dir / "run_info.json").write_text(json.dumps(run_info, indent=2))
+    if not no_mlflow:
+        _log_test_runs(MlflowClient(DEFAULT_MLFLOW_URI), runs, long)
+
+    build_report(
+        long, profile, context, info["served"]["seed"], out_dir, cohort_min, n_boot
+    )
+    click.echo(f"Test evaluation written to {out_dir}")
+
+
+@cli.command()
+@click.option(
+    "--results",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    required=True,
+    help="final_results.json of the experiment.",
+)
+@click.option("--cohort_min", type=float, default=DEFAULT_COHORT_MIN, show_default=True)
+@click.option("--n_boot", type=int, default=2000, show_default=True)
+def report(results: Path, cohort_min: float, n_boot: int) -> None:
+    """
+    Rebuild the tables and figures from the saved test predictions (no model).
+
+    Parameters
+    ----------
+    results : Path
+        ``final_results.json`` of the experiment.
+    cohort_min : float
+        Cohort cutoff of the readability curve.
+    n_boot : int
+        Bootstrap replicates.
+    """
+    out_dir = _test_dir(results)
+    run_info = json.loads((out_dir / "run_info.json").read_text())
+    build_report(
+        pd.read_parquet(out_dir / "predictions.parquet"),
+        pd.read_parquet(out_dir / "reconstruction_profile.parquet"),
+        pd.read_parquet(out_dir / "context.parquet"),
+        run_info["served_seed"],
+        out_dir,
+        cohort_min,
+        n_boot,
+    )
+    click.echo(f"Report rebuilt in {out_dir}")
 
 
 if __name__ == "__main__":

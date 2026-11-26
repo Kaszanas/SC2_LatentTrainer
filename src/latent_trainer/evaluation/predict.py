@@ -140,29 +140,10 @@ def predict_event(
         ``kl`` (mean over both players' latent dims), and per draw ``k``
         ``logit_s{k}`` and ``recon_sq_s{k}``.
     """
-    data_config = model.hparams["data_config"]
-    dataset = EventSequenceDataset(
-        split,
-        slice_ticks=data_config["slice_ticks"],
-        drop_tail_frac=data_config["drop_tail_frac"],
-        crop=condition.crop_s,
-    )
-    loader = DataLoader(
-        dataset,
-        batch_size=batch_size,
-        shuffle=False,
-        collate_fn=functools.partial(
-            collate_event_sequences,
-            max_events_per_slice=data_config["max_events_per_slice"],
-        ),
-    )
+    dataset, loader = _loader(model, split, condition.crop_s, batch_size)
     vae = cast(suEventGuidedVAE, model.model)
     generator = torch.Generator(device=device).manual_seed(seed)
-    autocast = torch.autocast(
-        device_type=device.type,
-        dtype=torch.bfloat16,
-        enabled=bf16 and device.type == "cuda",
-    )
+    autocast = _autocast(device, bf16)
 
     columns: dict[str, list] = {}
 
@@ -216,3 +197,146 @@ def predict_event(
     frame["label"] = frame["label"].astype(int)
     frame["p_win"] = 1.0 / (1.0 + np.exp(-frame["logit"].to_numpy(np.float64)))
     return frame
+
+
+@torch.no_grad()
+def reconstruction_profile(
+    model: LitEventGuidedVAE,
+    split: EventSplit,
+    device: torch.device,
+    batch_size: int = EVAL_BATCH_SIZE,
+    bf16: bool = True,
+) -> pd.DataFrame:
+    """
+    Squared reconstruction error per channel and game minute (whole game, ``mu``).
+
+    Errors are in the model's scaled channel space (z-units after each
+    channel's transform), so channels are comparable.
+
+    Parameters
+    ----------
+    model : LitEventGuidedVAE
+        Trained model in eval mode.
+    split : EventSplit
+        Split to evaluate.
+    device : torch.device
+        Device of the model.
+    batch_size : int
+        Games per batch, by default 64.
+    bf16 : bool
+        Run under bf16 autocast on CUDA, by default True.
+
+    Returns
+    -------
+    pd.DataFrame
+        One row per (``minute``, ``channel``) with ``sq_sum`` and ``n`` (the
+        observed player-slices of that minute); the mean error is
+        ``sq_sum / n``.
+    """
+    _, loader = _loader(model, split, None, batch_size)
+    vae = cast(suEventGuidedVAE, model.model)
+    channels = vae.transform.output_names
+    sq_sum: torch.Tensor | None = None
+    counts: torch.Tensor | None = None
+    for batch in loader:
+        batch = {key: value.to(device) for key, value in batch.items()}
+        with _autocast(device, bf16):
+            mu, _, target = vae._encode(batch)
+            b, p, latent = mu.shape
+            seconds = batch["slice_loops"].float() / GAME_LOOPS_PER_SECOND
+            recon = vae.decode(
+                mu.reshape(b * p, latent),
+                seconds.reshape(b * p, -1),
+                batch["race"].reshape(b * p),
+            ).reshape(b, p, seconds.shape[-1], -1)
+        valid = batch["slice_mask"]
+        squared = (recon.float() - target.float())[valid] ** 2  # [n_valid, C]
+        minute = (seconds[valid] // 60).long()
+        n_minutes = int(minute.max()) + 1
+        if sq_sum is None or counts is None or n_minutes > len(counts):
+            grown = max(n_minutes, 0 if counts is None else len(counts))
+            new_sum = squared.new_zeros(grown, squared.shape[1])
+            new_counts = squared.new_zeros(grown)
+            if sq_sum is not None and counts is not None:
+                new_sum[: len(counts)] = sq_sum
+                new_counts[: len(counts)] = counts
+            sq_sum, counts = new_sum, new_counts
+        sq_sum.index_add_(0, minute, squared)
+        counts.index_add_(0, minute, torch.ones_like(minute, dtype=counts.dtype))
+    assert sq_sum is not None and counts is not None
+    sums, ns = sq_sum.cpu().numpy(), counts.cpu().numpy()
+    return pd.DataFrame(
+        [
+            {"minute": m, "channel": name, "sq_sum": float(sums[m, c]), "n": int(ns[m])}
+            for m in range(len(ns))
+            if ns[m] > 0
+            for c, name in enumerate(channels)
+        ]
+    )
+
+
+def _loader(
+    model: LitEventGuidedVAE,
+    split: EventSplit,
+    crop_s: float | None,
+    batch_size: int,
+) -> tuple[EventSequenceDataset, DataLoader]:
+    """
+    Build the dataset and loader with the checkpoint's data settings.
+
+    Parameters
+    ----------
+    model : LitEventGuidedVAE
+        Model whose ``data_config`` hyperparameters set slicing, tail and cap.
+    split : EventSplit
+        Split to serve.
+    crop_s : float | None
+        Fixed cutoff in game seconds; None is the whole game minus the tail.
+    batch_size : int
+        Games per batch.
+
+    Returns
+    -------
+    tuple[EventSequenceDataset, DataLoader]
+        The dataset (for its replay indices and horizons) and an ordered loader.
+    """
+    data_config = model.hparams["data_config"]
+    dataset = EventSequenceDataset(
+        split,
+        slice_ticks=data_config["slice_ticks"],
+        drop_tail_frac=data_config["drop_tail_frac"],
+        crop=crop_s,
+    )
+    loader = DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        collate_fn=functools.partial(
+            collate_event_sequences,
+            max_events_per_slice=data_config["max_events_per_slice"],
+        ),
+    )
+    return dataset, loader
+
+
+def _autocast(device: torch.device, bf16: bool) -> torch.autocast:
+    """
+    Return a bf16 autocast context on CUDA, a disabled one elsewhere.
+
+    Parameters
+    ----------
+    device : torch.device
+        Device of the model.
+    bf16 : bool
+        Enable bf16 on CUDA.
+
+    Returns
+    -------
+    torch.autocast
+        The context manager.
+    """
+    return torch.autocast(
+        device_type=device.type,
+        dtype=torch.bfloat16,
+        enabled=bf16 and device.type == "cuda",
+    )

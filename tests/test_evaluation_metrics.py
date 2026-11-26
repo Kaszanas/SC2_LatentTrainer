@@ -114,6 +114,15 @@ def test_cluster_bootstrap_ignores_duplicates_within_a_cluster():
     assert tripled == pytest.approx(single)
 
 
+def test_undefined_statistic_gets_an_undefined_interval():
+    """A one-class group has no AUC on any resample, so its bounds are NaN."""
+    labels, logits = np.ones(6, dtype=int), np.arange(6.0)
+    value, low, high = m.cluster_bootstrap(
+        lambda idx: m.auc(labels[idx], logits[idx]), np.arange(6), n_boot=20
+    )
+    assert np.isnan(value) and np.isnan(low) and np.isnan(high)
+
+
 def test_summarise_reports_every_metric_with_an_interval():
     """Every metric comes with an interval around its value."""
     labels, logits = _data()

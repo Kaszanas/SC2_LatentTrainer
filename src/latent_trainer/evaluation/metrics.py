@@ -183,6 +183,40 @@ def cluster_bootstrap(
         The statistic on all rows, and the interval's lower and upper bound.
         Replicates returning NaN (e.g. one class only) are left out.
     """
+    out = cluster_bootstrap_many({"s": statistic}, clusters, n_boot, seed, alpha)
+    return out["s"]
+
+
+def cluster_bootstrap_many(
+    statistics: dict[str, Callable[[np.ndarray], float]],
+    clusters: Sequence,
+    n_boot: int = 2000,
+    seed: int = 0,
+    alpha: float = 0.05,
+) -> dict[str, tuple[float, float, float]]:
+    """
+    Percentile intervals of several statistics on the same cluster resamples.
+
+    Parameters
+    ----------
+    statistics : dict[str, Callable[[np.ndarray], float]]
+        Named statistics; each takes row indices (with repeats).
+    clusters : Sequence
+        Cluster label per row (the series id).
+    n_boot : int
+        Bootstrap replicates, by default 2000.
+    seed : int
+        Seed of the resampling, by default 0.
+    alpha : float
+        Two-sided miss rate, by default 0.05 (a 95% interval).
+
+    Returns
+    -------
+    dict[str, tuple[float, float, float]]
+        Per statistic: its value on all rows and the interval's bounds.
+        Replicates returning NaN (e.g. one class only) are left out; if all
+        are NaN, the bounds are NaN.
+    """
     _, codes = np.unique(np.asarray(clusters), return_inverse=True)
     order = np.argsort(codes, kind="stable")
     bounds = np.searchsorted(codes[order], np.arange(codes.max() + 2))
@@ -190,14 +224,24 @@ def cluster_bootstrap(
     n_clusters = len(members)
 
     rng = np.random.default_rng(seed)
-    point = statistic(np.arange(len(codes)))
-    replicates = np.empty(n_boot)
+    everything = np.arange(len(codes))
+    replicates = {name: np.empty(n_boot) for name in statistics}
     for b in range(n_boot):
         drawn = rng.integers(0, n_clusters, n_clusters)
-        replicates[b] = statistic(np.concatenate([members[c] for c in drawn]))
-    replicates = replicates[~np.isnan(replicates)]
-    low, high = np.quantile(replicates, [alpha / 2, 1 - alpha / 2])
-    return float(point), float(low), float(high)
+        idx = np.concatenate([members[c] for c in drawn])
+        for name, statistic in statistics.items():
+            replicates[name][b] = statistic(idx)
+
+    out = {}
+    for name, statistic in statistics.items():
+        kept = replicates[name][~np.isnan(replicates[name])]
+        if kept.size:
+            low, high = np.quantile(kept, [alpha / 2, 1 - alpha / 2])
+        else:
+            # Undefined on every resample (e.g. AUC of a one-class group).
+            low = high = np.nan
+        out[name] = (float(statistic(everything)), float(low), float(high))
+    return out
 
 
 def summarise(
@@ -230,12 +274,16 @@ def summarise(
     """
     labels, logits = np.asarray(labels), np.asarray(logits)
     out: dict[str, dict[str, float]] = {"n": {"value": float(len(labels))}}
+    statistics: dict[str, Callable[[np.ndarray], float]] = {}
     for name, fn in METRICS.items():
 
         def statistic(idx: np.ndarray, fn=fn) -> float:
             return fn(labels[idx], logits[idx])
 
-        value, low, high = cluster_bootstrap(statistic, clusters, n_boot, seed)
+        statistics[name] = statistic
+    for name, (value, low, high) in cluster_bootstrap_many(
+        statistics, clusters, n_boot, seed
+    ).items():
         out[name] = {"value": value, "low": low, "high": high}
     return out
 
