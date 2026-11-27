@@ -7,6 +7,8 @@ Usage:
     uv run --extra cuda python -m latent_trainer.evaluation report --results output/hpo/event_v1/final_results.json
     uv run --extra cuda python -m latent_trainer.evaluation interpret --results output/hpo/event_v1/final_results.json --split test
     uv run --extra cuda python -m latent_trainer.evaluation interpret-report --results output/hpo/event_v1/final_results.json --split test
+    uv run --extra cuda python -m latent_trainer.evaluation wpa --results output/hpo/event_v1/final_results.json
+    uv run --extra cuda python -m latent_trainer.evaluation wpa-report --results output/hpo/event_v1/final_results.json
 """
 
 from __future__ import annotations
@@ -50,6 +52,8 @@ from latent_trainer.evaluation.report import (
     build_report,
 )
 from latent_trainer.evaluation.strata import per_seed
+from latent_trainer.evaluation.wpa import win_curves
+from latent_trainer.evaluation.wpa_report import build_wpa_report
 from latent_trainer.features.data_utils import load_event_cache
 from latent_trainer.features.splits import SplitManifest
 from latent_trainer.features.type import EventDataBundle, EventSequenceDataset
@@ -706,6 +710,180 @@ def interpret_report(results: Path, split: str) -> None:
             tables, run_info["unit_names"], run_info["served_seed"], condition_dir
         )
     click.echo(f"Interpretation report rebuilt in {out_root}")
+
+
+def _wpa_dir(results: Path, split: str) -> Path:
+    """
+    Return the win-probability curve directory of an experiment and split.
+
+    Parameters
+    ----------
+    results : Path
+        ``final_results.json`` of the experiment.
+    split : str
+        Split of the curves.
+
+    Returns
+    -------
+    Path
+        ``output/eval/<experiment>/wpa_<split>``.
+    """
+    return OUTPUT_DIR / "eval" / results.parent.name / f"wpa_{split}"
+
+
+@cli.command()
+@click.option(
+    "--results",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    required=True,
+    help="final_results.json of the experiment.",
+)
+@click.option(
+    "--cache",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=DATA_DIR / "cached_dataset_events.pt",
+    show_default=True,
+)
+@click.option(
+    "--splits",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=DATA_DIR / "splits.json",
+    show_default=True,
+)
+@click.option(
+    "--split",
+    type=click.Choice(["val"]),
+    default="val",
+    show_default=True,
+    help="Validation only: thresholds and the moment definition are chosen here.",
+)
+@click.option("--seed", "seeds", type=int, multiple=True, help="Seeds to run.")
+@click.option("--all_seeds", is_flag=True, help="Run every seed (default: served).")
+@click.option("--n_games", type=int, default=None, help="Only the first N games.")
+@click.option("--chunk", type=int, default=64, show_default=True)
+@click.option("--force", is_flag=True, help="Overwrite an existing run.")
+def wpa(
+    results: Path,
+    cache: Path,
+    splits: Path,
+    split: str,
+    seeds: tuple[int, ...],
+    all_seeds: bool,
+    n_games: int | None,
+    chunk: int,
+    force: bool,
+) -> None:
+    """
+    Compute per-tick win-probability curves, then write their report.
+
+    Parameters
+    ----------
+    results : Path
+        ``final_results.json`` of the experiment.
+    cache : Path
+        Events cache the models were trained on.
+    splits : Path
+        Split manifest of the cache.
+    split : str
+        Split to run (validation only).
+    seeds : tuple[int, ...]
+        Seeds to run; empty runs the served seed.
+    all_seeds : bool
+        Run every seed.
+    n_games : int | None
+        Only the first ``n_games`` games of the split.
+    chunk : int
+        Prefixes per forward pass.
+    force : bool
+        Overwrite an existing run.
+
+    Raises
+    ------
+    click.ClickException
+        If the run exists and ``force`` is not set, or the served seed is not
+        among the seeds run.
+    """
+    out_dir = _wpa_dir(results, split)
+    if (out_dir / "run_info.json").exists() and not force:
+        raise click.ClickException(
+            f"{out_dir} exists. Use wpa-report to rebuild the figures, "
+            "or --force to redo."
+        )
+    info = json.loads(results.read_text())
+    served = info["served"]["seed"]
+    runs = info["runs"] if all_seeds else _load_runs(results, seeds or (served,))
+    if served not in {run["seed"] for run in runs}:
+        raise click.ClickException(f"the served seed {served} must be among the seeds")
+
+    bundle = load_event_cache(cache)
+    _check_data(results, cache, splits, bundle)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    evaluated = getattr(bundle, split)
+    games = (
+        None if n_games is None else list(range(min(n_games, len(evaluated.labels))))
+    )
+
+    frames, timings = [], {}
+    for run in runs:
+        start = time.time()
+        model = load_event_model(run["checkpoint"], device)
+        frame = win_curves(
+            model, evaluated, bundle.split_ids[split], device, games=games, chunk=chunk
+        )
+        frames.append(frame.assign(seed=run["seed"]))
+        timings[run["seed"]] = round(time.time() - start, 1)
+        logger.info("seed %d: curves in %.0f s", run["seed"], timings[run["seed"]])
+        del model
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
+    curves = pd.concat(frames, ignore_index=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    curves.to_parquet(out_dir / "curves.parquet", index=False)
+    build_wpa_report(curves, served, out_dir)
+
+    provenance = run_provenance(0, bundle.splits_sha256, file_sha256(cache), cache)
+    run_info = {
+        "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "git_commit": provenance["prov_git_commit"],
+        "git_dirty": provenance["prov_git_dirty"],
+        "cache_sha256": provenance["prov_cache_sha256"],
+        "split": split,
+        "served_seed": served,
+        "seeds": [run["seed"] for run in runs],
+        "n_games": int(curves["game"].nunique()),
+        "chunk": chunk,
+        "seconds": timings,
+    }
+    (out_dir / "run_info.json").write_text(json.dumps(run_info, indent=2))
+    click.echo(f"Win-probability curves written to {out_dir}")
+
+
+@cli.command("wpa-report")
+@click.option(
+    "--results",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    required=True,
+    help="final_results.json of the experiment.",
+)
+@click.option("--split", type=click.Choice(["val"]), default="val", show_default=True)
+def wpa_report(results: Path, split: str) -> None:
+    """
+    Rebuild the curve tables and figures from the saved curves.
+
+    Parameters
+    ----------
+    results : Path
+        ``final_results.json`` of the experiment.
+    split : str
+        Split of the curves.
+    """
+    out_dir = _wpa_dir(results, split)
+    run_info = json.loads((out_dir / "run_info.json").read_text())
+    build_wpa_report(
+        pd.read_parquet(out_dir / "curves.parquet"), run_info["served_seed"], out_dir
+    )
+    click.echo(f"Curve report rebuilt in {out_dir}")
 
 
 if __name__ == "__main__":
