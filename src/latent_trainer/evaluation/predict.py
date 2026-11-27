@@ -143,7 +143,7 @@ def predict_event(
     dataset, loader = _loader(model, split, condition.crop_s, batch_size)
     vae = cast(suEventGuidedVAE, model.model)
     generator = torch.Generator(device=device).manual_seed(seed)
-    autocast = _autocast(device, bf16)
+    autocast = autocast_context(device, bf16)
 
     columns: dict[str, list] = {}
 
@@ -240,7 +240,7 @@ def reconstruction_profile(
     counts: torch.Tensor | None = None
     for batch in loader:
         batch = {key: value.to(device) for key, value in batch.items()}
-        with _autocast(device, bf16):
+        with autocast_context(device, bf16):
             mu, _, target = vae._encode(batch)
             b, p, latent = mu.shape
             seconds = batch["slice_loops"].float() / GAME_LOOPS_PER_SECOND
@@ -319,7 +319,7 @@ def _loader(
     return dataset, loader
 
 
-def _autocast(device: torch.device, bf16: bool) -> torch.autocast:
+def autocast_context(device: torch.device, bf16: bool) -> torch.autocast:
     """
     Return a bf16 autocast context on CUDA, a disabled one elsewhere.
 

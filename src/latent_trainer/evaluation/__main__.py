@@ -5,6 +5,8 @@ Usage:
     uv run --extra cuda python -m latent_trainer.evaluation crosscheck --results output/hpo/event_v1/final_results.json
     uv run --extra cuda python -m latent_trainer.evaluation test --results output/hpo/event_v1/final_results.json
     uv run --extra cuda python -m latent_trainer.evaluation report --results output/hpo/event_v1/final_results.json
+    uv run --extra cuda python -m latent_trainer.evaluation interpret --results output/hpo/event_v1/final_results.json --split test
+    uv run --extra cuda python -m latent_trainer.evaluation interpret-report --results output/hpo/event_v1/final_results.json --split test
 """
 
 from __future__ import annotations
@@ -13,6 +15,7 @@ import json
 import logging
 import time
 from pathlib import Path
+from typing import cast
 
 import click
 import numpy as np
@@ -20,12 +23,21 @@ import pandas as pd
 import torch
 from mlflow import MlflowClient
 
+from latent_trainer.evaluation.attribution import minute_baseline
 from latent_trainer.evaluation.context import game_context
 from latent_trainer.evaluation.crosscheck import (
     compare,
     logged_validation,
     replicate_with_draws,
 )
+from latent_trainer.evaluation.interpret import (
+    ROW_TABLES,
+    InterpretSettings,
+    explain_game,
+    interpret_split,
+    top_units,
+)
+from latent_trainer.evaluation.interpret_report import build_interpret_report
 from latent_trainer.evaluation.predict import (
     conditions,
     load_event_model,
@@ -40,7 +52,8 @@ from latent_trainer.evaluation.report import (
 from latent_trainer.evaluation.strata import per_seed
 from latent_trainer.features.data_utils import load_event_cache
 from latent_trainer.features.splits import SplitManifest
-from latent_trainer.features.type import EventDataBundle
+from latent_trainer.features.type import EventDataBundle, EventSequenceDataset
+from latent_trainer.models.event_guided_vae import suEventGuidedVAE
 from latent_trainer.settings import (
     DATA_DIR,
     DEFAULT_MLFLOW_URI,
@@ -471,6 +484,228 @@ def report(results: Path, cohort_min: float, n_boot: int) -> None:
         n_boot,
     )
     click.echo(f"Report rebuilt in {out_dir}")
+
+
+# Conditions explained by the interpret command: whole game and 10 minutes.
+INTERPRET_CONDITIONS: dict[str, float | None] = {"full": None, "10min": 600.0}
+SAVED_TABLES = (*ROW_TABLES, "gradients_channel_minute", "attention_events")
+
+
+def _interpret_dir(results: Path, split: str) -> Path:
+    """
+    Return the interpretation directory of an experiment and split.
+
+    Parameters
+    ----------
+    results : Path
+        ``final_results.json`` of the experiment.
+    split : str
+        ``"val"`` or ``"test"``.
+
+    Returns
+    -------
+    Path
+        ``output/eval/<experiment>/interpret_<split>``.
+    """
+    return OUTPUT_DIR / "eval" / results.parent.name / f"interpret_{split}"
+
+
+@cli.command()
+@click.option(
+    "--results",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    required=True,
+    help="final_results.json of the experiment.",
+)
+@click.option(
+    "--cache",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=DATA_DIR / "cached_dataset_events.pt",
+    show_default=True,
+)
+@click.option(
+    "--splits",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=DATA_DIR / "splits.json",
+    show_default=True,
+)
+@click.option(
+    "--split", type=click.Choice(["val", "test"]), default="test", show_default=True
+)
+@click.option("--n_units", type=int, default=60, show_default=True)
+@click.option("--ig_steps", type=int, default=32, show_default=True)
+@click.option("--batch_size", type=int, default=32, show_default=True)
+@click.option("--force", is_flag=True, help="Overwrite an existing run.")
+def interpret(
+    results: Path,
+    cache: Path,
+    splits: Path,
+    split: str,
+    n_units: int,
+    ig_steps: int,
+    batch_size: int,
+    force: bool,
+) -> None:
+    """
+    Explain what the final models' predictions rely on, then write the report.
+
+    Parameters
+    ----------
+    results : Path
+        ``final_results.json`` of the experiment.
+    cache : Path
+        Events cache the models were trained on.
+    splits : Path
+        Split manifest of the cache.
+    split : str
+        Split to explain (develop on ``val``, report ``test``).
+    n_units : int
+        Most frequent training units to occlude.
+    ig_steps : int
+        Integrated-gradients steps.
+    batch_size : int
+        Games per batch.
+    force : bool
+        Overwrite an existing run.
+
+    Raises
+    ------
+    click.ClickException
+        If the split was already explained and ``force`` is not set.
+    """
+    out_root = _interpret_dir(results, split)
+    if (out_root / "run_info.json").exists() and not force:
+        raise click.ClickException(
+            f"{out_root} exists. Use interpret-report to rebuild the figures, "
+            "or --force to redo."
+        )
+    bundle = load_event_cache(cache)
+    _check_data(results, cache, splits, bundle)
+    info = json.loads(results.read_text())
+    served = info["served"]["seed"]
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    models = {
+        run["seed"]: load_event_model(run["checkpoint"], device) for run in info["runs"]
+    }
+    units = top_units(bundle.train, n_units)
+    # Integrated-gradients baseline: the average training player per minute.
+    baselines = {
+        seed: minute_baseline(
+            cast(suEventGuidedVAE, model.model),
+            bundle.train.stat_values,
+            bundle.train.stat_loops,
+        )
+        for seed, model in models.items()
+    }
+    settings = InterpretSettings(
+        units=units,
+        ig_steps=ig_steps,
+        batch_size=batch_size,
+        deletion_seed=served,
+        baseline_by_minute=baselines,
+    )
+    served_model = models[served]
+    data_config = served_model.hparams["data_config"]
+    unit_names = list(served_model.hparams["unit_vocab"])
+    evaluated = getattr(bundle, split)
+    replay_ids = bundle.split_ids[split]
+
+    timings = {}
+    for name, crop_s in INTERPRET_CONDITIONS.items():
+        start = time.time()
+        tables = interpret_split(models, evaluated, crop_s, device, settings)
+        condition_dir = out_root / name
+        condition_dir.mkdir(parents=True, exist_ok=True)
+        for table_name in SAVED_TABLES:
+            tables[table_name].to_parquet(
+                condition_dir / f"{table_name}.parquet", index=False
+            )
+        examples = build_interpret_report(tables, unit_names, served, condition_dir)
+
+        # Feedback-style explanations of the example games, for both players.
+        dataset = EventSequenceDataset(
+            evaluated,
+            slice_ticks=data_config["slice_ticks"],
+            drop_tail_frac=data_config["drop_tail_frac"],
+            crop=crop_s,
+        )
+        position = {int(r): i for i, r in enumerate(dataset.replay_indices)}
+        explained = {
+            example: {
+                "replay_id": replay_ids[game],
+                "label": int(evaluated.labels[game]),
+                "players": [
+                    explain_game(
+                        served_model,
+                        dataset[position[game]],
+                        player,
+                        units,
+                        device,
+                        baseline_by_minute=baselines[served],
+                    )
+                    for player in (0, 1)
+                ],
+            }
+            for example, game in examples.items()
+        }
+        (condition_dir / "example_explanations.json").write_text(
+            json.dumps(explained, indent=2)
+        )
+        timings[name] = round(time.time() - start, 1)
+        logger.info("%s: explained in %.0f s", name, timings[name])
+
+    provenance = run_provenance(0, bundle.splits_sha256, file_sha256(cache), cache)
+    run_info = {
+        "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "git_commit": provenance["prov_git_commit"],
+        "git_dirty": provenance["prov_git_dirty"],
+        "cache_sha256": provenance["prov_cache_sha256"],
+        "split": split,
+        "served_seed": served,
+        "seeds": sorted(models),
+        "conditions": INTERPRET_CONDITIONS,
+        "units": units,
+        "unit_names": unit_names,
+        "ig_steps": ig_steps,
+        "seconds": timings,
+    }
+    (out_root / "run_info.json").write_text(json.dumps(run_info, indent=2))
+    click.echo(f"Interpretation written to {out_root}")
+
+
+@cli.command("interpret-report")
+@click.option(
+    "--results",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    required=True,
+    help="final_results.json of the experiment.",
+)
+@click.option(
+    "--split", type=click.Choice(["val", "test"]), default="test", show_default=True
+)
+def interpret_report(results: Path, split: str) -> None:
+    """
+    Rebuild the interpretation figures and tables from the saved tables.
+
+    Parameters
+    ----------
+    results : Path
+        ``final_results.json`` of the experiment.
+    split : str
+        Split that was explained.
+    """
+    out_root = _interpret_dir(results, split)
+    run_info = json.loads((out_root / "run_info.json").read_text())
+    for name in run_info["conditions"]:
+        condition_dir = out_root / name
+        tables = {
+            table: pd.read_parquet(condition_dir / f"{table}.parquet")
+            for table in SAVED_TABLES
+        }
+        build_interpret_report(
+            tables, run_info["unit_names"], run_info["served_seed"], condition_dir
+        )
+    click.echo(f"Interpretation report rebuilt in {out_root}")
 
 
 if __name__ == "__main__":
