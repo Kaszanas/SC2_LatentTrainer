@@ -133,6 +133,7 @@ def game_logits(
     game: int,
     chunk: int,
     autocast: torch.autocast,
+    slice_budget: int = 8192,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """
     Logits of one game after every step, with each player advanced alone.
@@ -146,9 +147,13 @@ def game_logits(
     game : int
         Position of the game in the batch.
     chunk : int
-        Prefixes encoded per forward pass.
+        Most prefixes encoded per forward pass.
     autocast : torch.autocast
         Precision context of the forward passes.
+    slice_budget : int
+        Most padded slices (copies x players x batch slices) per forward
+        pass. Every copy carries the batch's full slice and event buffers,
+        so long games get fewer copies per pass, by default 8192.
 
     Returns
     -------
@@ -162,9 +167,10 @@ def game_logits(
     visible = visible_slices(
         batch["slice_loops"][game], batch["slice_mask"][game], loops
     )
+    per_pass = max(1, min(chunk, slice_budget // visible[0].numel()))
     parts = []
-    for start in range(0, len(loops), chunk):
-        copies = prefix_batch(batch, game, visible[start : start + chunk])
+    for start in range(0, len(loops), per_pass):
+        copies = prefix_batch(batch, game, visible[start : start + per_pass])
         with autocast:
             mu, _ = vae.encode(copies)
         parts.append(mu.float())
@@ -257,6 +263,7 @@ def win_curves(
     batch_games: int = 8,
     chunk: int = 64,
     bf16: bool = True,
+    slice_budget: int = 8192,
 ) -> pd.DataFrame:
     """
     Per-step win-probability curves of every game of a split.
@@ -280,9 +287,12 @@ def win_curves(
     batch_games : int
         Games collated together, by default 8.
     chunk : int
-        Prefixes per forward pass, by default 64.
+        Most prefixes per forward pass, by default 64.
     bf16 : bool
         Run under bf16 autocast on CUDA, by default True.
+    slice_budget : int
+        Most padded slices per forward pass (see :func:`game_logits`), by
+        default 8192.
 
     Returns
     -------
@@ -325,7 +335,7 @@ def win_curves(
         for game in range(cpu_batch["label"].shape[0]):
             replay = int(dataset.replay_indices[chosen[position]])
             position += 1
-            loops, logits = game_logits(vae, batch, game, chunk, autocast)
+            loops, logits = game_logits(vae, batch, game, chunk, autocast, slice_budget)
             loops_np = loops.cpu().numpy()
             frame = pd.DataFrame(
                 {

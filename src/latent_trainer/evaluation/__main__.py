@@ -761,6 +761,13 @@ def _wpa_dir(results: Path, split: str) -> Path:
 @click.option("--all_seeds", is_flag=True, help="Run every seed (default: served).")
 @click.option("--n_games", type=int, default=None, help="Only the first N games.")
 @click.option("--chunk", type=int, default=64, show_default=True)
+@click.option(
+    "--slice_budget",
+    type=int,
+    default=8192,
+    show_default=True,
+    help="Most padded slices per forward pass (lower it on GPU memory errors).",
+)
 @click.option("--force", is_flag=True, help="Overwrite an existing run.")
 def wpa(
     results: Path,
@@ -771,6 +778,7 @@ def wpa(
     all_seeds: bool,
     n_games: int | None,
     chunk: int,
+    slice_budget: int,
     force: bool,
 ) -> None:
     """
@@ -793,9 +801,11 @@ def wpa(
     n_games : int | None
         Only the first ``n_games`` games of the split.
     chunk : int
-        Prefixes per forward pass.
+        Most prefixes per forward pass.
+    slice_budget : int
+        Most padded slices per forward pass.
     force : bool
-        Overwrite an existing run.
+        Overwrite an existing run (finished seeds are reused unless forced).
 
     Raises
     ------
@@ -823,14 +833,29 @@ def wpa(
         None if n_games is None else list(range(min(n_games, len(evaluated.labels))))
     )
 
+    # Each seed is saved as soon as it is done, so a failed run resumes.
+    seed_dir = out_dir / "seeds"
+    seed_dir.mkdir(parents=True, exist_ok=True)
     frames, timings = [], {}
     for run in runs:
+        seed_path = seed_dir / f"s{run['seed']}_n{n_games or 'all'}.parquet"
+        if seed_path.exists() and not force:
+            logger.info("seed %d: reusing %s", run["seed"], seed_path)
+            frames.append(pd.read_parquet(seed_path))
+            continue
         start = time.time()
         model = load_event_model(run["checkpoint"], device)
         frame = win_curves(
-            model, evaluated, bundle.split_ids[split], device, games=games, chunk=chunk
-        )
-        frames.append(frame.assign(seed=run["seed"]))
+            model,
+            evaluated,
+            bundle.split_ids[split],
+            device,
+            games=games,
+            chunk=chunk,
+            slice_budget=slice_budget,
+        ).assign(seed=run["seed"])
+        frame.to_parquet(seed_path, index=False)
+        frames.append(frame)
         timings[run["seed"]] = round(time.time() - start, 1)
         logger.info("seed %d: curves in %.0f s", run["seed"], timings[run["seed"]])
         del model
@@ -838,7 +863,6 @@ def wpa(
             torch.cuda.empty_cache()
 
     curves = pd.concat(frames, ignore_index=True)
-    out_dir.mkdir(parents=True, exist_ok=True)
     curves.to_parquet(out_dir / "curves.parquet", index=False)
     build_wpa_report(curves, served, out_dir)
 
@@ -853,6 +877,7 @@ def wpa(
         "seeds": [run["seed"] for run in runs],
         "n_games": int(curves["game"].nunique()),
         "chunk": chunk,
+        "slice_budget": slice_budget,
         "seconds": timings,
     }
     (out_dir / "run_info.json").write_text(json.dumps(run_info, indent=2))
