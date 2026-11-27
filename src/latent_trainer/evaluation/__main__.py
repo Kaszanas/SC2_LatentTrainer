@@ -731,6 +731,28 @@ def _wpa_dir(results: Path, split: str) -> Path:
     return OUTPUT_DIR / "eval" / results.parent.name / f"wpa_{split}"
 
 
+def _min_crop_s(results: Path, seed: int) -> float:
+    """
+    Return the earliest training cutoff of one final model, in game seconds.
+
+    Parameters
+    ----------
+    results : Path
+        ``final_results.json`` of the experiment.
+    seed : int
+        Seed of the model.
+
+    Returns
+    -------
+    float
+        ``data_config["min_crop_s"]`` of its checkpoint; 0 if it has none.
+    """
+    run = next(r for r in _load_runs(results, (seed,)))
+    checkpoint = torch.load(run["checkpoint"], map_location="cpu", weights_only=False)
+    data_config = checkpoint["hyper_parameters"].get("data_config") or {}
+    return float(data_config.get("min_crop_s", 0.0))
+
+
 @cli.command()
 @click.option(
     "--results",
@@ -864,7 +886,8 @@ def wpa(
 
     curves = pd.concat(frames, ignore_index=True)
     curves.to_parquet(out_dir / "curves.parquet", index=False)
-    build_wpa_report(curves, served, out_dir)
+    min_t_s = _min_crop_s(results, served)
+    build_wpa_report(curves, served, out_dir, min_t_s)
 
     provenance = run_provenance(0, bundle.splits_sha256, file_sha256(cache), cache)
     run_info = {
@@ -878,6 +901,7 @@ def wpa(
         "n_games": int(curves["game"].nunique()),
         "chunk": chunk,
         "slice_budget": slice_budget,
+        "min_crop_s": min_t_s,
         "seconds": timings,
     }
     (out_dir / "run_info.json").write_text(json.dumps(run_info, indent=2))
@@ -905,8 +929,14 @@ def wpa_report(results: Path, split: str) -> None:
     """
     out_dir = _wpa_dir(results, split)
     run_info = json.loads((out_dir / "run_info.json").read_text())
+    served = run_info["served_seed"]
+    min_t_s = run_info.get("min_crop_s")
+    if min_t_s is None:
+        min_t_s = _min_crop_s(results, served)
+        run_info["min_crop_s"] = min_t_s
+        (out_dir / "run_info.json").write_text(json.dumps(run_info, indent=2))
     build_wpa_report(
-        pd.read_parquet(out_dir / "curves.parquet"), run_info["served_seed"], out_dir
+        pd.read_parquet(out_dir / "curves.parquet"), served, out_dir, min_t_s
     )
     click.echo(f"Curve report rebuilt in {out_dir}")
 

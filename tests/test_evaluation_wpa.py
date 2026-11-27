@@ -15,7 +15,11 @@ from latent_trainer.evaluation.wpa import (
     visible_slices,
     win_curves,
 )
-from latent_trainer.evaluation.wpa_report import build_wpa_report, example_games
+from latent_trainer.evaluation.wpa_report import (
+    build_wpa_report,
+    example_games,
+    in_distribution,
+)
 from latent_trainer.features.data_utils import collate_event_sequences
 from latent_trainer.features.event_transform import (
     EVENT_TYPE_NAMES,
@@ -245,3 +249,23 @@ def test_cli_refuses_the_test_split(tmp_path):
     )
     assert outcome.exit_code == 2
     assert "test" in outcome.output
+
+
+def test_in_distribution_drops_changes_from_untrained_prefixes():
+    """A change is kept only when its previous step is past the cutoff."""
+    steps = pd.DataFrame(
+        {"game": [0] * 4 + [1] * 3, "t_s": [100, 200, 300, 400, 250, 310, 320]}
+    )
+    kept = in_distribution(steps, min_t_s=300.0)
+    assert kept["t_s"].tolist() == [400, 320]
+
+
+def test_report_with_a_cutoff_uses_only_later_changes(run, tmp_path):
+    """With a cutoff past the first steps, the tables count fewer steps."""
+    _, _, curves = run
+    build_wpa_report(curves, served_seed=1, out_dir=tmp_path, min_t_s=60.0)
+    floor = pd.read_csv(tmp_path / "tables" / "noise_floor.csv")
+    total = floor[(floor["group"] == "all") & (floor["scale"] == "prob")]["n"].item()
+    one = curves[curves["seed"] == 1]
+    previous = one.groupby("game")["t_s"].shift(1)
+    assert total == int((previous >= 60.0).sum())

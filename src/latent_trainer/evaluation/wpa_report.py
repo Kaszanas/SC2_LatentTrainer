@@ -523,14 +523,19 @@ def _mmss_axis(ax: plt.Axes) -> None:
 
 
 def plot_example_group(
-    steps: pd.DataFrame, games: list[int], name: str, out_dir: Path
+    steps: pd.DataFrame,
+    games: list[int],
+    name: str,
+    out_dir: Path,
+    min_t_s: float = 0.0,
 ) -> None:
     """
     Curves and per-step shares of one group of example games.
 
     Each game gets two rows: the winner's win probability over game time
-    (dropped tail shaded, fights as grey marks sized by army value lost),
-    and each role's share of every step's change of their own win chance.
+    (the untrained start and the dropped tail shaded, fights as grey marks
+    sized by army value lost), and each role's share of every step's change
+    of their own win chance.
 
     Parameters
     ----------
@@ -542,6 +547,8 @@ def plot_example_group(
         Group name (file name ``examples_<name>``).
     out_dir : Path
         Figure directory.
+    min_t_s : float
+        Earliest game second the model was trained on, by default 0.
     """
     if not games:
         return
@@ -549,8 +556,8 @@ def plot_example_group(
     fig, axes = plt.subplots(
         2 * len(games),
         1,
-        figsize=(width, 0.27 * width * len(games) + 0.4),
-        gridspec_kw={"height_ratios": [2, 1] * len(games)},
+        figsize=(width, 0.3 * width * len(games) + 0.6),
+        gridspec_kw={"height_ratios": [2, 1] * len(games), "hspace": 0.45},
     )
     size, fight, _ = activity_flags(steps, "army_value")
     for index, game in enumerate(games):
@@ -559,9 +566,9 @@ def plot_example_group(
         seconds = rows["t_s"].to_numpy()
         tail_start = rows["full_horizon_s"].iloc[0]
         for ax in (top, bottom):
-            ax.axvspan(
-                tail_start, seconds.max(), color=style.GRID_COLOR, alpha=0.6, lw=0
-            )
+            for start, end in ((seconds.min(), min_t_s), (tail_start, seconds.max())):
+                if end > start:
+                    ax.axvspan(start, end, color=style.GRID_COLOR, alpha=0.6, lw=0)
             _mmss_axis(ax)
             ax.set_xlim(seconds.min(), seconds.max())
         top.plot(seconds, winner_curve(rows), color=ROLE_COLORS["winner"], lw=1.2)
@@ -610,9 +617,19 @@ def plot_example_group(
         )
         bottom.axhline(0, color=style.INK_SECONDARY, lw=0.5)
         bottom.set_ylabel("Own\nchange")
-        if index == 0:
-            bottom.legend(loc="lower left", ncols=2, fontsize="small")
-    axes[-1].set_xlabel("Game time (m:ss)")
+    handles, labels = axes[1].get_legend_handles_labels()
+    axes[0].legend(
+        handles,
+        labels,
+        loc="lower right",
+        bbox_to_anchor=(1.0, 1.0),
+        ncols=2,
+        fontsize="small",
+        frameon=False,
+    )
+    axes[-1].set_xlabel(
+        "Game time (m:ss); shaded: before training cutoffs, dropped tail"
+    )
     style.save_figure(fig, out_dir, f"examples_{name}")
 
 
@@ -665,8 +682,33 @@ def plot_summary(steps: pd.DataFrame, shares: pd.DataFrame, out_dir: Path) -> No
     style.save_figure(fig, out_dir, "curve_summary")
 
 
+def in_distribution(steps: pd.DataFrame, min_t_s: float) -> pd.DataFrame:
+    """
+    Keep the steps whose change starts at or after ``min_t_s``.
+
+    Training cut games no earlier than ``min_crop_s``, so the model never
+    saw a shorter prefix and its probability before then is not meaningful.
+    A step is kept when the step before it is already past that point, so
+    no kept change starts from an unseen prefix.
+
+    Parameters
+    ----------
+    steps : pd.DataFrame
+        Step table sorted by curve and step.
+    min_t_s : float
+        Earliest game second the model was trained on.
+
+    Returns
+    -------
+    pd.DataFrame
+        The kept steps with a fresh index.
+    """
+    previous = steps.groupby(_per_game(steps), sort=False)["t_s"].shift(1)
+    return steps[previous >= min_t_s].reset_index(drop=True)
+
+
 def build_wpa_report(
-    curves: pd.DataFrame, served_seed: int, out_dir: Path
+    curves: pd.DataFrame, served_seed: int, out_dir: Path, min_t_s: float = 0.0
 ) -> dict[str, list[int]]:
     """
     Write every table and figure of the curve run.
@@ -679,6 +721,9 @@ def build_wpa_report(
         Seed whose curves are drawn and used for the per-seed statistics.
     out_dir : Path
         Run directory (``tables/`` and ``figures/`` are created).
+    min_t_s : float
+        Earliest game second the model was trained on (``min_crop_s``);
+        statistics and example choice use only later changes, by default 0.
 
     Returns
     -------
@@ -691,7 +736,7 @@ def build_wpa_report(
 
     floors, shares, fights, splits, moves, agreement = [], [], [], [], [], []
     for scale in SCALES:
-        steps = shapley_steps(curves, scale)
+        steps = in_distribution(shapley_steps(curves, scale), min_t_s)
         served = steps[steps["seed"] == served_seed].reset_index(drop=True)
         floors.append(noise_floor(served).assign(scale=scale))
         shares.append(concentration(served).assign(scale=scale))
@@ -716,9 +761,10 @@ def build_wpa_report(
     pd.concat(agreement).to_csv(table_dir / "seed_agreement.csv", index=False)
 
     probability = shapley_steps(curves[curves["seed"] == served_seed], "prob")
-    examples = example_games(probability)
+    trained = in_distribution(probability, min_t_s)
+    examples = example_games(trained)
     (table_dir / "examples.json").write_text(json.dumps(examples, indent=2))
     for name, games in examples.items():
-        plot_example_group(probability, games, name, figure_dir)
-    plot_summary(probability, all_shares[all_shares["scale"] == "prob"], figure_dir)
+        plot_example_group(probability, games, name, figure_dir, min_t_s)
+    plot_summary(trained, all_shares[all_shares["scale"] == "prob"], figure_dir)
     return examples
