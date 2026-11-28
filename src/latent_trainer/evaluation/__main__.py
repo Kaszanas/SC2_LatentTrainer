@@ -20,7 +20,6 @@ from pathlib import Path
 from typing import cast
 
 import click
-import numpy as np
 import pandas as pd
 import torch
 from mlflow import MlflowClient
@@ -41,15 +40,14 @@ from latent_trainer.evaluation.interpret import (
 )
 from latent_trainer.evaluation.interpret_report import build_interpret_report
 from latent_trainer.evaluation.predict import (
-    conditions,
     load_event_model,
-    predict_event,
+    predict_ticks,
     reconstruction_profile,
 )
 from latent_trainer.evaluation.report import (
     DEFAULT_COHORT_MIN,
-    MAIN_CONDITIONS,
     build_report,
+    last_ticks,
 )
 from latent_trainer.evaluation.strata import per_seed
 from latent_trainer.evaluation.wpa import win_curves
@@ -68,16 +66,16 @@ from latent_trainer.tracking.mlflow_utils import file_sha256, run_provenance
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_CUTOFFS_MIN: tuple[float, ...] = tuple(float(m) for m in range(2, 21))
 KEEP_COLUMNS = [
     "replay_id",
     "label",
+    "tick",
+    "t_s",
     "horizon_s",
+    "is_last",
+    "n_ticks",
     "logit",
     "p_win",
-    "recon_sq",
-    "recon_cells",
-    "kl",
 ]
 
 
@@ -109,9 +107,9 @@ def _log_test_runs(client: MlflowClient, runs: list[dict], long: pd.DataFrame) -
     runs : list[dict]
         Final runs (``seed``, ``run_id``, ``checkpoint``).
     long : pd.DataFrame
-        Long test prediction table.
+        Long per-tick test prediction table.
     """
-    table = per_seed(long[long["condition"].isin(MAIN_CONDITIONS)], ["condition"])
+    table = per_seed(last_ticks(long).assign(scope="final"), ["scope"])
     for run in runs:
         experiment_id = client.get_run(run["run_id"]).info.experiment_id
         created = client.create_run(
@@ -124,7 +122,7 @@ def _log_test_runs(client: MlflowClient, runs: list[dict], long: pd.DataFrame) -
         for row in table[table["seed"] == run["seed"]].itertuples():
             for metric in ("accuracy", "auc", "log_loss", "brier", "ece", "n"):
                 client.log_metric(
-                    run_id, f"test_{metric}_{row.condition}", getattr(row, metric)
+                    run_id, f"test_{metric}_{row.scope}", getattr(row, metric)
                 )
         client.set_terminated(run_id)
 
@@ -263,33 +261,29 @@ def crosscheck(
             run["checkpoint"], map_location="cpu", weights_only=False
         )
         epoch = int(checkpoint["epoch"])
-        conds = conditions(model.hparams["data_config"]["val_cutoffs_min"])
-
-        replicated = {}
-        for condition in conds:
-            frame = predict_event(
-                model,
-                bundle.val,
-                bundle.split_ids["val"],
-                condition,
-                device,
-                n_samples=n_draws,
-                seed=draw_seed,
-            )
-            path = out_dir / f"s{run['seed']}" / f"{condition.name}.parquet"
-            path.parent.mkdir(parents=True, exist_ok=True)
-            frame.to_parquet(path)
-            replicated[condition.name] = replicate_with_draws(
-                frame, model.kl_beta, n_draws
-            )
-            logger.info("seed %d %s: %d games", run["seed"], condition.name, len(frame))
-
-        tags = [c.name for c in conds]
-        logged = logged_validation(client, run["run_id"], epoch, tags)
+        ticks = predict_ticks(
+            model,
+            bundle.val,
+            bundle.split_ids["val"],
+            device,
+            n_samples=n_draws,
+            seed=draw_seed,
+        )
+        path = out_dir / f"s{run['seed']}" / "ticks.parquet"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        ticks.to_parquet(path)
+        replicated = replicate_with_draws(ticks, n_draws)
+        logged = logged_validation(client, run["run_id"], epoch)
         table = compare(logged, replicated)
         table.insert(0, "seed", run["seed"])
         table.insert(1, "epoch", epoch)
         tables.append(table)
+        logger.info(
+            "seed %d: %d ticks of %d games",
+            run["seed"],
+            len(ticks),
+            ticks["replay_id"].nunique(),
+        )
 
     report = pd.concat(tables, ignore_index=True)
     report.to_csv(out_dir / "crosscheck.csv", index=False)
@@ -327,15 +321,6 @@ def crosscheck(
     show_default=True,
     help="EDA replay metadata (player identities and game length).",
 )
-@click.option(
-    "--cutoff",
-    "cutoffs",
-    type=float,
-    multiple=True,
-    default=DEFAULT_CUTOFFS_MIN,
-    show_default=True,
-    help="Fixed cutoffs in game minutes.",
-)
 @click.option("--cohort_min", type=float, default=DEFAULT_COHORT_MIN, show_default=True)
 @click.option("--n_boot", type=int, default=2000, show_default=True)
 @click.option("--no_mlflow", is_flag=True, help="Do not log test_eval runs.")
@@ -345,7 +330,6 @@ def test(
     cache: Path,
     splits: Path,
     metadata: Path,
-    cutoffs: tuple[float, ...],
     cohort_min: float,
     n_boot: int,
     no_mlflow: bool,
@@ -364,8 +348,6 @@ def test(
         Split manifest of the cache.
     metadata : Path
         EDA replay metadata.
-    cutoffs : tuple[float, ...]
-        Fixed cutoffs in game minutes; must include ``cohort_min``.
     cohort_min : float
         Cohort cutoff of the readability curve.
     n_boot : int
@@ -379,8 +361,6 @@ def test(
     ------
     click.ClickException
         If the test split was already evaluated and ``force`` is not set.
-    click.BadParameter
-        If ``cohort_min`` is not one of the cutoffs.
     """
     out_dir = _test_dir(results)
     predictions_path = out_dir / "predictions.parquet"
@@ -388,10 +368,6 @@ def test(
         raise click.ClickException(
             f"{predictions_path} exists: the test split is evaluated once. "
             "Use the report command to rebuild tables, or --force to redo."
-        )
-    if cohort_min not in cutoffs:
-        raise click.BadParameter(
-            "must be one of the cutoffs", param_hint="--cohort_min"
         )
 
     bundle = load_event_cache(cache)
@@ -405,16 +381,8 @@ def test(
     frames, profiles = [], []
     for run in runs:
         model = load_event_model(run["checkpoint"], device)
-        for condition in conditions(sorted(cutoffs)):
-            frame = predict_event(
-                model, bundle.test, bundle.split_ids["test"], condition, device
-            )
-            crop_min = np.nan if condition.crop_s is None else condition.crop_s / 60
-            frames.append(
-                frame[KEEP_COLUMNS].assign(
-                    seed=run["seed"], condition=condition.name, crop_min=crop_min
-                )
-            )
+        ticks = predict_ticks(model, bundle.test, bundle.split_ids["test"], device)
+        frames.append(ticks[KEEP_COLUMNS].assign(seed=run["seed"]))
         profiles.append(
             reconstruction_profile(model, bundle.test, device).assign(seed=run["seed"])
         )
@@ -441,7 +409,7 @@ def test(
         "splits_sha256": bundle.splits_sha256,
         "served_seed": info["served"]["seed"],
         "runs": runs,
-        "cutoffs_min": sorted(cutoffs),
+        "cohort_min": cohort_min,
         "n_test_games": len(context),
     }
     (out_dir / "run_info.json").write_text(json.dumps(run_info, indent=2))
@@ -782,13 +750,12 @@ def _min_crop_s(results: Path, seed: int) -> float:
 @click.option("--seed", "seeds", type=int, multiple=True, help="Seeds to run.")
 @click.option("--all_seeds", is_flag=True, help="Run every seed (default: served).")
 @click.option("--n_games", type=int, default=None, help="Only the first N games.")
-@click.option("--chunk", type=int, default=64, show_default=True)
 @click.option(
-    "--slice_budget",
+    "--batch_games",
     type=int,
-    default=8192,
+    default=16,
     show_default=True,
-    help="Most padded slices per forward pass (lower it on GPU memory errors).",
+    help="Games per forward pass (lower it on GPU memory errors).",
 )
 @click.option("--force", is_flag=True, help="Overwrite an existing run.")
 def wpa(
@@ -799,8 +766,7 @@ def wpa(
     seeds: tuple[int, ...],
     all_seeds: bool,
     n_games: int | None,
-    chunk: int,
-    slice_budget: int,
+    batch_games: int,
     force: bool,
 ) -> None:
     """
@@ -822,10 +788,8 @@ def wpa(
         Run every seed.
     n_games : int | None
         Only the first ``n_games`` games of the split.
-    chunk : int
-        Most prefixes per forward pass.
-    slice_budget : int
-        Most padded slices per forward pass.
+    batch_games : int
+        Games per forward pass.
     force : bool
         Overwrite an existing run (finished seeds are reused unless forced).
 
@@ -873,8 +837,7 @@ def wpa(
             bundle.split_ids[split],
             device,
             games=games,
-            chunk=chunk,
-            slice_budget=slice_budget,
+            batch_games=batch_games,
         ).assign(seed=run["seed"])
         frame.to_parquet(seed_path, index=False)
         frames.append(frame)
@@ -899,8 +862,7 @@ def wpa(
         "served_seed": served,
         "seeds": [run["seed"] for run in runs],
         "n_games": int(curves["game"].nunique()),
-        "chunk": chunk,
-        "slice_budget": slice_budget,
+        "batch_games": batch_games,
         "min_crop_s": min_t_s,
         "seconds": timings,
     }

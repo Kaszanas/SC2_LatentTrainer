@@ -67,9 +67,6 @@ class ExperimentConfig:
     drop_tail_frac : float
         Event model: share of each game's slices dropped from the end, by
         default 0.1.
-    val_cutoffs_min : tuple[float, ...]
-        Event model: fixed validation cutoffs in game minutes, validated next
-        to the whole game, by default (5, 10, 15).
     kl_warmup_epochs : float
         Event model: epochs over which the KL weight ramps up, by default 2.0.
     precision : str
@@ -168,7 +165,6 @@ class ExperimentConfig:
     # Event model data settings (fixed during the search):
     slice_ticks: int = 1
     drop_tail_frac: float = 0.1
-    val_cutoffs_min: tuple[float, ...] = (5.0, 10.0, 15.0)
     kl_warmup_epochs: float = 2.0
     precision: str = "bf16-mixed"
     num_workers: int = 0

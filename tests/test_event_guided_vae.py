@@ -17,9 +17,20 @@ from latent_trainer.features.event_transform import (
     PlayerEventStreams,
     ReplayEventSample,
 )
+from latent_trainer.features.perception_action_cycle import GAME_LOOPS_PER_SECOND
 from latent_trainer.features.preprocess_events import _flatten_split
 from latent_trainer.features.type import EventSequenceDataset, EventSplit
-from latent_trainer.models.lightning.lit_event_guided_vae import LitEventGuidedVAE
+from latent_trainer.models.event_guided_vae import (
+    N_RECON_PAST,
+    final_state,
+    last_ticks,
+)
+from latent_trainer.models.lightning.lit_event_guided_vae import (
+    LitEventGuidedVAE,
+    cutoff_ticks,
+    pair_rows,
+    tick_weights,
+)
 
 VOCAB = ["<PAD>", "<UNK>", "Marine", "SCV", "Zergling"]
 SMALL = dict(
@@ -101,17 +112,22 @@ def _swap(batch: dict) -> dict:
 
 
 def test_output_shapes():
-    """Latents per player, a reconstruction per observed slice, one logit per pair."""
+    """Latents and one logit per tick; each tick reconstructs Q queried ticks."""
     split = _split()
     module = _module(split).eval()
     batch = _batch(split, range(4))
     out = module(batch)
     slices = batch["slice_mask"].shape[2]
-    assert out["mu"].shape == out["logvar"].shape == (4, 2, SMALL["latent_dim"])
+    latent = SMALL["latent_dim"]
+    queries = N_RECON_PAST + 2  # the tick itself, earlier ticks, the next tick
+    assert out["mu"].shape == out["logvar"].shape == (4, 2, slices, latent)
     assert (
-        out["recon"].shape == out["target"].shape == (4, 2, slices, N_STAT_CHANNELS - 1)
+        out["recon"].shape
+        == out["target"].shape
+        == (4, 2, slices, queries, N_STAT_CHANNELS - 1)
     )
-    assert out["logit"].shape == (4, 1)
+    assert out["recon_valid"].shape == (4, 2, slices, queries)
+    assert out["logit"].shape == out["pair_mask"].shape == (4, slices)
 
 
 def test_padding_does_not_change_the_encoding():
@@ -121,7 +137,104 @@ def test_padding_does_not_change_the_encoding():
     with torch.no_grad():
         alone, _ = module.model.encode(_batch(split, [0]))
         padded, _ = module.model.encode(_batch(split, [0, 7]))
-    assert torch.allclose(alone[0], padded[0], atol=1e-5)
+    n_slices = alone.shape[2]
+    assert torch.allclose(alone[0], padded[0, :, :n_slices], atol=1e-5)
+
+
+def _perturb_after(batch: dict, tick: int) -> dict:
+    """Change every real input after ``tick``: stats, event units and types."""
+    changed = {key: value.clone() for key, value in batch.items()}
+    for game in range(changed["label"].shape[0]):
+        for player in range(2):
+            real = changed["slice_mask"][game, player, tick + 1 :]
+            rows = changed["slice_stat_index"][game, player, tick + 1 :][real]
+            changed["stat_values"][game, player, rows] += 500.0
+    later = (changed["evt_slice"] > tick) & changed["evt_mask"]
+    changed["evt_unit"] = torch.where(later, 2, changed["evt_unit"])
+    changed["evt_type"] = torch.where(later, 1, changed["evt_type"])
+    return changed
+
+
+@pytest.mark.parametrize("tick", [0, 4, 8])
+def test_outputs_at_a_tick_ignore_everything_after_it(tick):
+    """Causality: changing any input after tick t leaves outputs up to t alone."""
+    split = _split()
+    module = _module(split).eval()
+    batch = _batch(split, range(4))
+    changed = _perturb_after(batch, tick)
+    with torch.no_grad():
+        mu, logvar = module.model.encode(batch)
+        mu_changed, logvar_changed = module.model.encode(changed)
+    keep = slice(0, tick + 1)
+    assert torch.allclose(mu[:, :, keep], mu_changed[:, :, keep], atol=1e-5)
+    assert torch.allclose(logvar[:, :, keep], logvar_changed[:, :, keep], atol=1e-5)
+    assert not torch.allclose(mu[:, :, tick + 1 :], mu_changed[:, :, tick + 1 :])
+
+
+@pytest.mark.parametrize("tick", [3, 9])
+def test_the_logit_at_a_tick_equals_the_game_cut_there(tick):
+    """One pass over the whole game gives the cropped game's prediction."""
+    split = _split()
+    module = _module(split).eval()
+    games = [2, 5]
+    batch = _batch(split, games)
+    loop = int(batch["slice_loops"][0, 0, tick])
+    cropped_set = EventSequenceDataset(
+        split, drop_tail_frac=0.0, crop=loop / GAME_LOOPS_PER_SECOND
+    )
+    positions = [cropped_set.replay_indices.tolist().index(g) for g in games]
+    cropped = collate_event_sequences(
+        [cropped_set[p] for p in positions], max_events_per_slice=8
+    )
+    with torch.no_grad():
+        mu, _ = module.model.encode(batch)
+        per_tick = module.model.tick_logits(mu)[:, tick]
+        mu_cut, _ = module.model.encode(cropped)
+        at_cut = module.model.cls(final_state(mu_cut, cropped))[:, 0]
+    assert torch.allclose(per_tick, at_cut, atol=1e-5)
+
+
+def test_reconstruction_queries_forecast_the_next_tick_only_when_it_exists():
+    """Query 0 is the tick, earlier queries precede it, the last is t + 1."""
+    split = _split()
+    module = _module(split).eval()
+    batch = _batch(split, [0, 7])
+    query, valid = module.model.recon_queries(batch)
+    ticks = torch.arange(query.shape[2]).view(1, 1, -1)
+    assert torch.equal(query[..., 0], ticks.expand_as(query[..., 0]))
+    past = query[..., 1:-1]
+    assert ((past < ticks.unsqueeze(-1)) | ~valid[..., 1:-1]).all()
+    assert not valid[..., 0, 1:-1].any()  # nothing before the first tick
+    following = (ticks + 1).expand_as(query[..., -1])
+    assert torch.equal(query[..., -1][valid[..., -1]], following[valid[..., -1]])
+    # The last real tick of each stream has no next tick to forecast.
+    last = last_ticks(batch)
+    for game in range(2):
+        for player in range(2):
+            assert not valid[game, player, last[game, player], -1]
+
+
+def test_every_game_weighs_the_same_whatever_its_length():
+    """Row weights sum to 1 per batch and are equal across games."""
+    split = _split()
+    batch = _batch(split, [0, 7])
+    games, ticks, weight = pair_rows(batch)
+    totals = torch.zeros(2).index_add_(0, games, weight)
+    assert torch.allclose(totals, torch.full((2,), 0.5))
+    assert torch.allclose(tick_weights(batch).sum(), torch.tensor(1.0))
+    assert len(ticks) == int(batch["slice_mask"].all(dim=1).sum())
+
+
+def test_cutoff_ticks_read_the_last_tick_before_and_skip_short_games():
+    """At a cutoff, games that end earlier are left out."""
+    split = _split()
+    batch = _batch(split, [0, 7])  # 10 and 17 ticks
+    cutoff_s = 12 * 160 / GAME_LOOPS_PER_SECOND
+    tick, included = cutoff_ticks(batch, cutoff_s)
+    assert included.tolist() == [False, True]
+    assert int(tick[1]) == 12
+    full_tick, full_included = cutoff_ticks(batch, None)
+    assert full_included.all() and full_tick.tolist() == [9, 16]
 
 
 def test_batches_without_index_keys_encode_identically():
@@ -146,8 +259,8 @@ def test_swapping_players_negates_the_logit_exactly():
     with torch.no_grad():
         mu, _ = module.model.encode(batch)
         mu_swapped, _ = module.model.encode(_swap(batch))
-        logit = module.model.cls(mu)
-        logit_swapped = module.model.cls(mu_swapped)
+        logit = module.model.tick_logits(mu)
+        logit_swapped = module.model.tick_logits(mu_swapped)
     assert torch.allclose(mu_swapped, mu.flip(1), atol=1e-5)
     assert torch.allclose(logit_swapped, -logit, atol=1e-5)
 
@@ -214,8 +327,17 @@ def test_training_updates_all_three_parameter_groups(tmp_path):
     # The fitted input scaling is not trained.
     assert torch.equal(before["model.transform.mean"], after["model.transform.mean"])
     assert int(module.kl_step) == 2  # two training batches
-    for name in ("val_loss", "val_vae_loss", "val_cls_loss", "val_acc", "val_kl"):
-        assert name in trainer.callback_metrics
+    for name in (
+        "val_loss",
+        "val_vae_loss",
+        "val_cls_loss",
+        "val_acc",
+        "val_kl",
+        "val_forecast_loss",
+        "val_acc_final",
+        "val_objective",
+    ):
+        assert name in trainer.callback_metrics, name
 
 
 def test_checkpoint_round_trip_keeps_vocab_and_scaling(tmp_path):
@@ -244,11 +366,10 @@ def test_bf16_autocast_forward_and_loss():
     split = _split()
     module = _module(split)
     batch = _batch(split, range(4))
+    inputs, label = module._unpack(batch)
     with torch.autocast("cpu", dtype=torch.bfloat16):
-        vae_loss, logit, _ = module._vae_forward(batch)
-        loss = vae_loss + module._outcome_loss(
-            logit, module._prepare_label(batch["label"])
-        )
+        vae_loss, logit, _ = module._vae_forward(inputs)
+        loss = vae_loss + module._outcome_loss(logit, label)
     loss.backward()
     assert torch.isfinite(loss)
 

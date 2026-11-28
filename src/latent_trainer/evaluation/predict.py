@@ -1,19 +1,22 @@
 """
-Per-game predictions of a trained event model on one split and condition.
+Per-tick predictions of a trained event model on one split.
 
-A condition is the whole game (minus the dropped tail) or a fixed cutoff in
-game seconds. Every metric, table and figure is computed from the per-game
-tables written here, so no later step needs the model again.
+The model is causal, so one pass over each whole game (minus the dropped
+tail) gives its win probability after every tick, from the game so far: the
+table written here has one row per game and tick both players have. Every
+metric, table and figure is computed from it, so no later step needs the
+model again; any single game time (e.g. to compare with a model trained for
+that horizon) is a row filter, not a new run.
 
-The outcome is read from the posterior mean ``mu``, so predictions are
-deterministic. Validation during training read it from a sampled ``z``; set
-``n_samples`` to also record seeded draws that reproduce that protocol.
+Predictions use the posterior mean ``mu``, so they are deterministic.
+Validation during training scored sampled ``z``; set ``n_samples`` to also
+record seeded draws that reproduce that protocol. Reconstruction is each
+tick's latent decoded at its own tick.
 """
 
 from __future__ import annotations
 
 import functools
-from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
@@ -25,48 +28,10 @@ from torch.utils.data import DataLoader
 from latent_trainer.features.data_utils import collate_event_sequences
 from latent_trainer.features.perception_action_cycle import GAME_LOOPS_PER_SECOND
 from latent_trainer.features.type import EventSequenceDataset, EventSplit
-from latent_trainer.models.event_guided_vae import suEventGuidedVAE
+from latent_trainer.models.event_guided_vae import pair_mask, suEventGuidedVAE
 from latent_trainer.models.lightning.lit_event_guided_vae import LitEventGuidedVAE
 
-# Batch size of the validation loaders during training (``max(batch_size, 64)``).
-EVAL_BATCH_SIZE = 64
-
-
-@dataclass(frozen=True)
-class Condition:
-    """
-    One evaluation setting.
-
-    Parameters
-    ----------
-    name : str
-        ``"full"`` or e.g. ``"5min"``, matching the training-time tags.
-    crop_s : float | None
-        Fixed cutoff in game seconds; None is the whole game minus the tail.
-    """
-
-    name: str
-    crop_s: float | None
-
-
-def conditions(cutoffs_min: list[float], full: bool = True) -> list[Condition]:
-    """
-    Build the whole-game condition and one per cutoff.
-
-    Parameters
-    ----------
-    cutoffs_min : list[float]
-        Cutoffs in game minutes.
-    full : bool
-        Include the whole-game condition first, by default True.
-
-    Returns
-    -------
-    list[Condition]
-        The conditions, named like the training-time validation tags.
-    """
-    fixed = [Condition(f"{minutes:g}min", minutes * 60.0) for minutes in cutoffs_min]
-    return ([Condition("full", None)] if full else []) + fixed
+EVAL_BATCH_SIZE = 32
 
 
 def load_event_model(checkpoint: Path | str, device: torch.device) -> LitEventGuidedVAE:
@@ -90,11 +55,10 @@ def load_event_model(checkpoint: Path | str, device: torch.device) -> LitEventGu
 
 
 @torch.no_grad()
-def predict_event(
+def predict_ticks(
     model: LitEventGuidedVAE,
     split: EventSplit,
     replay_ids: list[str],
-    condition: Condition,
     device: torch.device,
     n_samples: int = 0,
     seed: int = 0,
@@ -102,7 +66,7 @@ def predict_event(
     bf16: bool = True,
 ) -> pd.DataFrame:
     """
-    Run the model over one split under one condition.
+    Run the model once over every game of a split and keep every tick.
 
     Data settings (slice length, tail drop, event cap) come from the
     checkpoint, so the model sees exactly what it was validated on.
@@ -115,8 +79,6 @@ def predict_event(
         Split to evaluate.
     replay_ids : list[str]
         Replay id per replay of the split, in split order.
-    condition : Condition
-        Whole game or fixed cutoff.
     device : torch.device
         Device of the model.
     n_samples : int
@@ -125,78 +87,84 @@ def predict_event(
     seed : int
         Seed of the draws, by default 0.
     batch_size : int
-        Games per batch, by default 64 (as validation during training).
+        Games per batch, by default 32.
     bf16 : bool
         Run under bf16 autocast on CUDA, as training did, by default True.
 
     Returns
     -------
     pd.DataFrame
-        One row per evaluated game: ``replay_id``, ``label``, ``horizon_s``
-        (end of the kept game), ``batch``, ``logit`` and ``p_win`` (from
-        ``mu``), ``recon_sq`` (summed squared error of the scaled channels,
-        decoded from ``mu``) over ``recon_cells`` (observed player-slices
-        times reconstructed channels),
-        ``kl`` (mean over both players' latent dims), and per draw ``k``
-        ``logit_s{k}`` and ``recon_sq_s{k}``.
+        One row per (game, tick both players have): ``replay_id``, ``label``,
+        ``tick``, ``t_s`` (game seconds at the end of the tick),
+        ``horizon_s`` (end of the kept game), ``is_last`` (the game's last
+        tick), ``n_ticks`` (the game's ticks), ``logit`` and ``p_win`` (from
+        ``mu``), and per draw ``k`` ``logit_s{k}``.
     """
-    dataset, loader = _loader(model, split, condition.crop_s, batch_size)
+    dataset, loader = _loader(model, split, None, batch_size)
     vae = cast(suEventGuidedVAE, model.model)
     generator = torch.Generator(device=device).manual_seed(seed)
     autocast = autocast_context(device, bf16)
 
-    columns: dict[str, list] = {}
+    parts: dict[str, list[np.ndarray]] = {}
 
-    def add(name: str, values: torch.Tensor) -> None:
-        columns.setdefault(name, []).append(values.float().cpu().numpy())
+    def add(name: str, values: np.ndarray) -> None:
+        parts.setdefault(name, []).append(values)
 
-    for batch_index, batch in enumerate(loader):
-        batch = {key: value.to(device) for key, value in batch.items()}
-        n_games = batch["label"].shape[0]
+    position = 0
+    for cpu_batch in loader:
+        batch = {key: value.to(device) for key, value in cpu_batch.items()}
         with autocast:
-            mu, logvar, target = vae._encode(batch)
-            mask = batch["slice_mask"].unsqueeze(-1).float()
-            seconds = batch["slice_loops"].float() / GAME_LOOPS_PER_SECOND
+            mu, logvar = vae.encode(batch)
+        logits = {"logit": vae.tick_logits(mu.float())}
+        for k in range(n_samples):
+            noise = torch.randn(
+                mu.shape, generator=generator, device=device, dtype=mu.dtype
+            )
+            z = (mu + noise * torch.exp(0.5 * logvar)).float()
+            logits[f"logit_s{k}"] = vae.tick_logits(z)
+        logits_np = {name: value.cpu().numpy() for name, value in logits.items()}
 
-            def recon_sq(z: torch.Tensor) -> tuple[torch.Tensor, int]:
-                b, p, latent = z.shape
-                recon = vae.decode(
-                    z.reshape(b * p, latent),
-                    seconds.reshape(b * p, -1),
-                    batch["race"].reshape(b * p),
-                ).reshape(b, p, seconds.shape[-1], -1)
-                # The decoder's channels can be fewer than the cache's (the
-                # target leaves some out), so the count comes from its output.
-                squared = (recon.float() - target.float()) ** 2 * mask
-                return squared.sum(dim=(1, 2, 3)), recon.shape[-1]
-
-            add("logit", vae.cls(mu)[:, 0])
-            squared, n_recon_channels = recon_sq(mu)
-            add("recon_sq", squared)
-            for k in range(n_samples):
-                noise = torch.randn(
-                    mu.shape, generator=generator, device=device, dtype=mu.dtype
-                )
-                z = mu + noise * torch.exp(0.5 * logvar)
-                add(f"logit_s{k}", vae.cls(z)[:, 0])
-                add(f"recon_sq_s{k}", recon_sq(z)[0])
-        mu32, logvar32 = mu.float(), logvar.float()
-        add("kl", -0.5 * (1 + logvar32 - mu32.pow(2) - logvar32.exp()).mean(dim=(1, 2)))
-        add("recon_cells", batch["slice_mask"].sum(dim=(1, 2)) * n_recon_channels)
-        add("label", batch["label"])
-        columns.setdefault("batch", []).append(np.full(n_games, batch_index))
+        shared = pair_mask(cpu_batch).numpy()
+        loops = cpu_batch["slice_loops"][:, 0].numpy()
+        labels = cpu_batch["label"].numpy()
+        for game in range(shared.shape[0]):
+            replay = int(dataset.replay_indices[position])
+            position += 1
+            ticks = np.flatnonzero(shared[game])
+            n_ticks = len(ticks)
+            add("replay_id", np.full(n_ticks, replay_ids[replay], dtype=object))
+            add("label", np.full(n_ticks, int(labels[game])))
+            add("tick", ticks)
+            add("t_s", loops[game, ticks] / GAME_LOOPS_PER_SECOND)
+            horizon = float(dataset.horizon_loops[replay]) / GAME_LOOPS_PER_SECOND
+            add("horizon_s", np.full(n_ticks, horizon))
+            add("is_last", np.arange(n_ticks) == n_ticks - 1)
+            add("n_ticks", np.full(n_ticks, n_ticks))
+            for name, values in logits_np.items():
+                add(name, values[game, ticks])
 
     frame = pd.DataFrame(
-        {name: np.concatenate(parts) for name, parts in columns.items()}
+        {name: np.concatenate(values) for name, values in parts.items()}
     )
-    replays = dataset.replay_indices.numpy()
-    frame.insert(0, "replay_id", [replay_ids[r] for r in replays])
-    frame.insert(
-        2, "horizon_s", dataset.horizon_loops[replays].numpy() / GAME_LOOPS_PER_SECOND
-    )
-    frame["label"] = frame["label"].astype(int)
     frame["p_win"] = 1.0 / (1.0 + np.exp(-frame["logit"].to_numpy(np.float64)))
     return frame
+
+
+def final_ticks(ticks: pd.DataFrame) -> pd.DataFrame:
+    """
+    Keep each game's last tick: the prediction from the whole kept game.
+
+    Parameters
+    ----------
+    ticks : pd.DataFrame
+        Output of :func:`predict_ticks` (optionally with more columns).
+
+    Returns
+    -------
+    pd.DataFrame
+        One row per game (and seed, if present).
+    """
+    return ticks[ticks["is_last"]].reset_index(drop=True)
 
 
 @torch.no_grad()
@@ -242,13 +210,8 @@ def reconstruction_profile(
         batch = {key: value.to(device) for key, value in batch.items()}
         with autocast_context(device, bf16):
             mu, _, target = vae._encode(batch)
-            b, p, latent = mu.shape
-            seconds = batch["slice_loops"].float() / GAME_LOOPS_PER_SECOND
-            recon = vae.decode(
-                mu.reshape(b * p, latent),
-                seconds.reshape(b * p, -1),
-                batch["race"].reshape(b * p),
-            ).reshape(b, p, seconds.shape[-1], -1)
+            recon = own_tick_recon(vae, mu, batch)
+        seconds = batch["slice_loops"].float() / GAME_LOOPS_PER_SECOND
         valid = batch["slice_mask"]
         squared = (recon.float() - target.float())[valid] ** 2  # [n_valid, C]
         minute = (seconds[valid] // 60).long()
@@ -273,6 +236,30 @@ def reconstruction_profile(
             for c, name in enumerate(channels)
         ]
     )
+
+
+def own_tick_recon(vae: suEventGuidedVAE, z: torch.Tensor, batch: dict) -> torch.Tensor:
+    """
+    Decode each tick's latent at its own tick.
+
+    Parameters
+    ----------
+    vae : suEventGuidedVAE
+        The model.
+    z : torch.Tensor
+        Per-tick latents ``[B, 2, S, L]``.
+    batch : dict
+        The batch ``z`` was encoded from.
+
+    Returns
+    -------
+    torch.Tensor
+        Scaled channels ``[B, 2, S, C]``.
+    """
+    n_slices = z.shape[2]
+    ticks = torch.arange(n_slices, device=z.device).view(1, 1, -1, 1)
+    query = ticks.expand(z.shape[0], z.shape[1], -1, 1)
+    return vae.decode_ticks(z, batch, query)[..., 0, :]
 
 
 def _loader(

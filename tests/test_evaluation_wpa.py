@@ -12,7 +12,6 @@ from latent_trainer.evaluation.wpa import (
     LOST_ARMY_CHANNELS,
     UNIT_DIED,
     shapley_steps,
-    visible_slices,
     win_curves,
 )
 from latent_trainer.evaluation.wpa_report import (
@@ -103,9 +102,9 @@ def run():
     models = {1: _model(split, 1), 2: _model(split, 2)}
     curves = pd.concat(
         [
-            win_curves(model, split, _ids(split), CPU, chunk=7, bf16=False).assign(
-                seed=seed
-            )
+            win_curves(
+                model, split, _ids(split), CPU, batch_games=3, bf16=False
+            ).assign(seed=seed)
             for seed, model in models.items()
         ],
         ignore_index=True,
@@ -161,18 +160,6 @@ def test_player_shares_add_up_to_the_change(run, scale):
     assert np.allclose(total, steps.loc[later, "delta"], atol=1e-9)
     assert steps.loc[~later, "delta"].isna().all()
     assert np.allclose(steps["own_p1"], -steps["phi_p1"], equal_nan=True)
-
-
-def test_visible_slices_hide_the_future():
-    """A prefix shows real slices ending at or before its loop, nothing else."""
-    slice_loops = torch.tensor([[160, 320, 480, 0], [160, 320, 480, 640]])
-    slice_mask = torch.tensor([[True, True, True, False], [True, True, True, True]])
-    visible = visible_slices(slice_loops, slice_mask, torch.tensor([160, 480]))
-    assert visible[0].tolist() == [[True, False, False, False]] * 2
-    assert visible[1].tolist() == [
-        [True, True, True, False],
-        [True, True, True, False],
-    ]
 
 
 def test_activity_counts_follow_the_raw_streams(run):

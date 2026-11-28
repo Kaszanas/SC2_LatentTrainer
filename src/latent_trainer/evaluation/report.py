@@ -1,11 +1,15 @@
 """
 Tables and figures of the test evaluation, built from the saved predictions.
 
-Nothing here touches a model: every output is computed from the long per-game
+Nothing here touches a model: every output is computed from the long per-tick
 table and the reconstruction profile written by the ``test`` command, so the
 report can be regenerated (``report`` command) after any style change.
 Figures reuse the EDA style module; each figure's numbers are also saved as
 CSV next to it.
+
+No game time is singled out. The overall and breakdown tables score each
+game's last tick (the whole kept game); the readability curve scores every
+tick; the time-to-end table pools every tick by how long the game still ran.
 """
 
 from __future__ import annotations
@@ -20,7 +24,6 @@ import pandas as pd
 from latent_trainer.analysis.eda import style
 from latent_trainer.evaluation.metrics import sigmoid
 from latent_trainer.evaluation.strata import (
-    FULL,
     across_seeds,
     overlap_summary,
     per_seed,
@@ -29,9 +32,9 @@ from latent_trainer.evaluation.strata import (
     with_time_to_end,
 )
 
-MAIN_CONDITIONS: tuple[str, ...] = (FULL, "5min", "10min", "15min")
-BREAKDOWN_CONDITIONS: tuple[str, ...] = (FULL, "5min", "10min")
-CONDITION_LABELS: dict[str, str] = {FULL: "Whole game (90%)"}
+SCOPE = "scope"
+LAST_TICK = "End of game (90%)"
+ALL_TICKS = "Every tick"
 # Pools of the readability curve: blue is the EDA's single-series colour; the
 # cohort takes reference slot 6 (green), unused by the EDA's race and outcome
 # colours. Validated as a pair; the cohort is also dashed and direct-labelled.
@@ -44,43 +47,21 @@ MIN_GAMES_SHOWN = 30
 DEFAULT_COHORT_MIN = 15.0
 
 
-def condition_label(name: str) -> str:
+def last_ticks(long: pd.DataFrame) -> pd.DataFrame:
     """
-    Return the display name of a condition.
-
-    Parameters
-    ----------
-    name : str
-        ``"full"`` or e.g. ``"5min"``.
-
-    Returns
-    -------
-    str
-        E.g. ``"Whole game (90%)"`` or ``"5 min"``.
-    """
-    return CONDITION_LABELS.get(name, name.replace("min", " min"))
-
-
-def order_conditions(long: pd.DataFrame) -> pd.DataFrame:
-    """
-    Make ``condition`` an ordered categorical: whole game, then by cutoff.
+    Keep each game's last tick: the prediction from the whole kept game.
 
     Parameters
     ----------
     long : pd.DataFrame
-        Long prediction table with ``condition`` and ``crop_min``.
+        Long per-tick prediction table with ``is_last``.
 
     Returns
     -------
     pd.DataFrame
-        A copy with the ordered ``condition``.
+        One row per (seed, game).
     """
-    cutoffs = long.loc[long["crop_min"].notna(), ["condition", "crop_min"]]
-    timed = cutoffs.drop_duplicates().sort_values("crop_min")["condition"].tolist()
-    order = [FULL, *timed] if (long["condition"] == FULL).any() else timed
-    out = long.copy()
-    out["condition"] = pd.Categorical(out["condition"], categories=order, ordered=True)
-    return out
+    return long[long["is_last"]].reset_index(drop=True)
 
 
 def _mean_sd(mean: float, sd: float, percent: bool) -> str:
@@ -181,8 +162,7 @@ def display_table(table: pd.DataFrame, by: list[str]) -> pd.DataFrame:
     """
     out = pd.DataFrame()
     for column in by:
-        values = table[column].astype(str)
-        out[column] = values.map(condition_label) if column == "condition" else values
+        out[column] = table[column].astype(str)
     out["Games"] = table["n"].astype(int)
     for metric, label, percent in (
         ("accuracy", "Accuracy (%)", True),
@@ -213,17 +193,18 @@ def display_table(table: pd.DataFrame, by: list[str]) -> pd.DataFrame:
     small = (table["n"] < MIN_GAMES_SHOWN).to_numpy()
     metric_columns = [c for c in out.columns if c not in (*by, "Games")]
     out.loc[small, metric_columns] = "--"
-    return out.rename(columns={"condition": "Condition"})
+    return out.rename(columns={SCOPE: "Scored ticks"})
 
 
 def plot_readability(summary: pd.DataFrame, cohort_min: float, out_dir: Path) -> None:
     """
-    Accuracy, AUC and games per cutoff minute, for all games and the cohort.
+    Accuracy, AUC and games at every tick, for all games and the cohort.
 
     Parameters
     ----------
     summary : pd.DataFrame
-        :func:`across_seeds` of :func:`readability` by ``pool`` and ``minute``.
+        :func:`across_seeds` of :func:`readability` by ``pool`` and ``tick``,
+        with each tick's ``minute``.
     cohort_min : float
         The cohort's cutoff, for the labels.
     out_dir : Path
@@ -263,18 +244,18 @@ def plot_readability(summary: pd.DataFrame, cohort_min: float, out_dir: Path) ->
                 mean,
                 color=POOL_COLORS[pool],
                 linestyle=POOL_LINESTYLES[pool],
-                marker="o",
-                markersize=2.5,
                 label=labels[pool],
             )
         ax.set_ylabel(ylabel)
     axes[0].legend(loc="upper left")
 
     running = summary[summary["pool"] == "all"]
-    axes[2].bar(running["minute"], running["n"], width=0.7, color=style.NEUTRAL_COLOR)
+    axes[2].fill_between(
+        running["minute"], running["n"], color=style.NEUTRAL_COLOR, linewidth=0
+    )
     axes[2].set_ylabel("Games")
-    axes[2].set_xlabel("Cutoff (game minutes)")
-    axes[2].set_xticks(np.arange(2, running["minute"].max() + 1, 2))
+    axes[2].set_xlabel("Game time (minutes)")
+    axes[2].set_xticks(np.arange(0, running["minute"].max() + 1, 2))
     fig.align_ylabels(axes)
     style.save_figure(fig, out_dir, "readability")
 
@@ -283,12 +264,12 @@ def plot_calibration(
     long: pd.DataFrame, served_seed: int, out_dir: Path
 ) -> pd.DataFrame:
     """
-    Reliability diagrams of the served model, whole game and at 10 minutes.
+    Reliability diagrams of the served model: last tick and every tick.
 
     Parameters
     ----------
     long : pd.DataFrame
-        Long prediction table.
+        Long per-tick prediction table.
     served_seed : int
         The served model's seed.
     out_dir : Path
@@ -297,16 +278,15 @@ def plot_calibration(
     Returns
     -------
     pd.DataFrame
-        The plotted bins: ``condition``, ``bin``, ``n``, ``mean_p`` and
+        The plotted bins: ``scope``, ``bin``, ``n``, ``mean_p`` and
         ``win_rate``.
     """
     rows = []
-    conditions = [c for c in (FULL, "10min") if (long["condition"] == c).any()]
+    served = long[long["seed"] == served_seed]
+    scopes = {LAST_TICK: last_ticks(served), ALL_TICKS: served}
     width, _ = style.figure_size("single")
-    fig, axes = plt.subplots(1, len(conditions), figsize=(width, width * 0.55))
-    axes = np.atleast_1d(axes)
-    for ax, condition in zip(axes, conditions, strict=True):
-        games = long[(long["seed"] == served_seed) & (long["condition"] == condition)]
+    fig, axes = plt.subplots(1, len(scopes), figsize=(width, width * 0.55))
+    for ax, (scope, games) in zip(axes, scopes.items(), strict=True):
         probs = sigmoid(games["logit"].to_numpy())
         bins = np.minimum((probs * CALIBRATION_BINS).astype(int), CALIBRATION_BINS - 1)
         table = (
@@ -314,7 +294,7 @@ def plot_calibration(
             .groupby("bin")
             .agg(n=("y", "size"), mean_p=("p", "mean"), win_rate=("y", "mean"))
             .reset_index()
-            .assign(condition=condition)
+            .assign(scope=scope)
         )
         rows.append(table)
         ax.plot([0, 1], [0, 1], color=style.INK_SECONDARY, linewidth=0.6, linestyle=":")
@@ -325,7 +305,7 @@ def plot_calibration(
         ax.set_ylim(0, 1)
         ax.set_aspect("equal")
         ax.set_xlabel("Predicted P(player 1 wins)")
-        ax.text(0.04, 0.92, condition_label(condition), transform=ax.transAxes)
+        ax.text(0.04, 0.92, scope, transform=ax.transAxes)
     axes[0].set_ylabel("Observed win rate")
     style.save_figure(fig, out_dir, "calibration")
     return pd.concat(rows, ignore_index=True)
@@ -435,7 +415,7 @@ def build_report(
     Parameters
     ----------
     long : pd.DataFrame
-        Long prediction table with the game context merged in.
+        Long per-tick prediction table with the game context merged in.
     profile : pd.DataFrame
         Reconstruction profiles of every seed.
     context : pd.DataFrame
@@ -457,7 +437,7 @@ def build_report(
     style.apply_style(style.active_style())
     tables, figures = out_dir / "tables", out_dir / "figures"
     tables.mkdir(parents=True, exist_ok=True)
-    long = order_conditions(long)
+    final = last_ticks(long).assign(**{SCOPE: LAST_TICK})
     written = []
 
     def save(table: pd.DataFrame, name: str, by: list[str], caption: str) -> None:
@@ -471,18 +451,14 @@ def build_report(
             )
         )
 
-    main = long[long["condition"].isin(MAIN_CONDITIONS)]
     save(
-        metric_table(main, ["condition"], served_seed, n_boot),
+        metric_table(final, [SCOPE], served_seed, n_boot),
         "overall",
-        ["condition"],
-        "Test results per condition: mean ± sd over 5 seeds and the served "
-        "model's series-clustered 95% interval.",
+        [SCOPE],
+        "Test results at the end of each game (the kept 90%): mean ± sd over "
+        "5 seeds and the served model's series-clustered 95% interval.",
     )
-    every = metric_table(long, ["condition"], served_seed, n_boot)
-    every.to_csv(tables / "all_conditions.csv", index=False)
 
-    breakdown = long[long["condition"].isin(BREAKDOWN_CONDITIONS)]
     for column, name, caption in (
         ("duration_bucket", "duration", "Test results by total game length (minutes)."),
         ("matchup", "matchup", "Test results by matchup."),
@@ -493,20 +469,22 @@ def build_report(
         ),
     ):
         save(
-            metric_table(breakdown, ["condition", column], served_seed, n_boot),
+            metric_table(final, [column], served_seed, n_boot),
             name,
-            ["condition", column],
-            caption,
+            [column],
+            caption + " Scored at the end of each game.",
         )
     save(
         metric_table(with_time_to_end(long), ["to_end_bucket"], served_seed, n_boot),
         "time_to_end",
         ["to_end_bucket"],
-        "Test results over all fixed cutoffs, by minutes from the cutoff to the "
-        "end of the game.",
+        "Test results over every tick, by minutes from the tick to the end of "
+        "the game.",
     )
 
-    curve = across_seeds(readability(long, cohort_min), ["pool", "minute"])
+    curve = across_seeds(readability(long, cohort_min), ["pool", "tick"])
+    minutes = long.groupby("tick")["t_s"].first() / 60.0
+    curve["minute"] = curve["tick"].map(minutes)
     curve.to_csv(tables / "readability.csv", index=False)
     plot_readability(curve, cohort_min, figures)
 

@@ -1,11 +1,13 @@
 """
 Check the evaluation pipeline against the validation metrics logged in MLflow.
 
-Training validated with a sampled ``z``, averaged per batch of 64. This module
-rebuilds those numbers from the per-game tables of :mod:`predict` (with
-seeded draws) and reads the logged ones at the checkpoint's epoch. Agreement
-within the spread of the draws shows that the pipeline feeds the model
-exactly what validation did, before the test split is touched.
+Training validated with a sampled ``z`` at every tick, each game weighted
+equally. This module rebuilds that accuracy and classification loss from the
+per-tick table of :mod:`predict` (with seeded draws) and reads the logged
+ones at the checkpoint's epoch. Agreement within the spread of the draws
+shows that the pipeline reads the model exactly as validation did, before the
+test split is touched. The VAE loss depends on random reconstruction queries
+and is not part of the check.
 """
 
 from __future__ import annotations
@@ -14,65 +16,50 @@ import numpy as np
 import pandas as pd
 from mlflow import MlflowClient
 
-from latent_trainer.evaluation.metrics import accuracy, log_loss
-
-LOGGED = {"acc": "val_acc", "cls_loss": "val_cls_loss", "vae_loss": "val_vae_loss"}
+LOGGED = {"acc": "val_acc", "cls_loss": "val_cls_loss"}
 
 
-def replicate_validation(
-    frame: pd.DataFrame, kl_beta: float, draw: int | None
-) -> dict[str, float]:
+def replicate_validation(ticks: pd.DataFrame, draw: int | None) -> dict[str, float]:
     """
-    Rebuild one condition's validation metrics from a per-game table.
+    Rebuild the validation accuracy and classification loss from a tick table.
 
     Parameters
     ----------
-    frame : pd.DataFrame
-        Output of :func:`~latent_trainer.evaluation.predict.predict_event`.
-    kl_beta : float
-        Full KL weight (validation runs outside the warm-up).
+    ticks : pd.DataFrame
+        Output of :func:`~latent_trainer.evaluation.predict.predict_ticks`.
     draw : int | None
         Use sampled draw ``k``; None uses ``mu``.
 
     Returns
     -------
     dict[str, float]
-        ``acc`` (percent), ``cls_loss`` and ``vae_loss``, weighted as in
-        ``LitEventGuidedVAE.on_validation_epoch_end``.
+        ``acc`` (percent) and ``cls_loss``: means over all ticks, each game
+        weighted equally, as in ``LitEventGuidedVAE.validation_step``.
     """
     suffix = "" if draw is None else f"_s{draw}"
-    logits = frame[f"logit{suffix}"].to_numpy()
-    labels = frame["label"].to_numpy()
-
-    # Per batch: masked mean squared error plus beta times the mean KL,
-    # then a game-weighted mean over batches.
-    per_batch = frame.groupby("batch").agg(
-        n=("label", "size"),
-        squared=(f"recon_sq{suffix}", "sum"),
-        cells=("recon_cells", "sum"),
-        kl=("kl", "mean"),
-    )
-    recon = per_batch["squared"] / per_batch["cells"].clip(lower=1.0)
-    vae = recon + kl_beta * per_batch["kl"]
+    logits = ticks[f"logit{suffix}"].to_numpy(np.float64)
+    labels = ticks["label"].to_numpy(np.float64)
+    weight = 1.0 / ticks["n_ticks"].to_numpy(np.float64)
+    weight = weight / weight.sum()
+    # Binary cross-entropy with logits, written stably.
+    bce = np.maximum(logits, 0) - logits * labels + np.log1p(np.exp(-np.abs(logits)))
+    correct = ((logits > 0) == (labels == 1)).astype(np.float64)
     return {
-        "acc": accuracy(labels, logits) * 100,
-        "cls_loss": log_loss(labels, logits),
-        "vae_loss": float((vae * per_batch["n"]).sum() / per_batch["n"].sum()),
+        "acc": float((weight * correct).sum() * 100),
+        "cls_loss": float((weight * bce).sum()),
     }
 
 
 def replicate_with_draws(
-    frame: pd.DataFrame, kl_beta: float, n_draws: int
+    ticks: pd.DataFrame, n_draws: int
 ) -> dict[str, dict[str, float]]:
     """
     Mean and spread of the replicated metrics over the sampled draws, plus ``mu``.
 
     Parameters
     ----------
-    frame : pd.DataFrame
-        Per-game table with ``n_draws`` draws.
-    kl_beta : float
-        Full KL weight.
+    ticks : pd.DataFrame
+        Tick table with ``n_draws`` draws.
     n_draws : int
         Draws recorded in the table.
 
@@ -81,8 +68,8 @@ def replicate_with_draws(
     dict[str, dict[str, float]]
         ``{metric: {"sampled_mean", "sampled_std", "mu"}}``.
     """
-    draws = [replicate_validation(frame, kl_beta, k) for k in range(n_draws)]
-    from_mu = replicate_validation(frame, kl_beta, None)
+    draws = [replicate_validation(ticks, k) for k in range(n_draws)]
+    from_mu = replicate_validation(ticks, None)
     return {
         metric: {
             "sampled_mean": float(np.mean([d[metric] for d in draws])),
@@ -94,14 +81,13 @@ def replicate_with_draws(
 
 
 def logged_validation(
-    client: MlflowClient, run_id: str, epoch: int, tags: list[str]
-) -> dict[str, dict[str, float]]:
+    client: MlflowClient, run_id: str, epoch: int
+) -> dict[str, float]:
     """
     Read the validation metrics a run logged at one epoch.
 
-    MLflow drops the ``@`` of the logged names (``val_acc@full`` is stored as
-    ``val_accfull``). The epoch's step is the step at which the ``epoch``
-    metric had that value and a validation metric was logged.
+    The epoch's step is the step at which the ``epoch`` metric had that value
+    and a validation metric was logged.
 
     Parameters
     ----------
@@ -111,13 +97,11 @@ def logged_validation(
         Training run.
     epoch : int
         Checkpoint epoch.
-    tags : list[str]
-        Condition names, e.g. ``["full", "5min"]``.
 
     Returns
     -------
-    dict[str, dict[str, float]]
-        ``{tag: {"acc", "cls_loss", "vae_loss"}}``.
+    dict[str, float]
+        ``{"acc", "cls_loss"}``.
 
     Raises
     ------
@@ -129,50 +113,45 @@ def logged_validation(
         for m in client.get_metric_history(run_id, "epoch")
         if int(m.value) == epoch
     }
-    out: dict[str, dict[str, float]] = {}
-    for tag in tags:
-        out[tag] = {}
-        for name, key in LOGGED.items():
-            history = client.get_metric_history(run_id, f"{key}{tag}")
-            values = [m.value for m in history if m.step in epoch_steps]
-            if not values:
-                raise LookupError(f"{run_id}: no {key}{tag} at epoch {epoch}")
-            out[tag][name] = values[-1]
+    out: dict[str, float] = {}
+    for name, key in LOGGED.items():
+        history = client.get_metric_history(run_id, key)
+        values = [m.value for m in history if m.step in epoch_steps]
+        if not values:
+            raise LookupError(f"{run_id}: no {key} at epoch {epoch}")
+        out[name] = values[-1]
     return out
 
 
 def compare(
-    logged: dict[str, dict[str, float]],
-    replicated: dict[str, dict[str, dict[str, float]]],
+    logged: dict[str, float], replicated: dict[str, dict[str, float]]
 ) -> pd.DataFrame:
     """
     Side-by-side table of logged and replicated metrics.
 
     Parameters
     ----------
-    logged : dict[str, dict[str, float]]
+    logged : dict[str, float]
         Output of :func:`logged_validation`.
-    replicated : dict[str, dict[str, dict[str, float]]]
-        ``{tag: output of replicate_with_draws}``.
+    replicated : dict[str, dict[str, float]]
+        Output of :func:`replicate_with_draws`.
 
     Returns
     -------
     pd.DataFrame
-        One row per condition and metric: ``logged``, ``sampled_mean``,
-        ``sampled_std``, ``z`` (gap in draw standard deviations) and ``mu``.
+        One row per metric: ``logged``, ``sampled_mean``, ``sampled_std``,
+        ``z`` (gap in draw standard deviations) and ``mu``.
     """
     rows = []
-    for tag, metrics in replicated.items():
-        for metric, values in metrics.items():
-            gap = logged[tag][metric] - values["sampled_mean"]
-            spread = values["sampled_std"]
-            rows.append(
-                {
-                    "condition": tag,
-                    "metric": metric,
-                    "logged": logged[tag][metric],
-                    **values,
-                    "z": gap / spread if spread > 0 else float("nan"),
-                }
-            )
+    for metric, values in replicated.items():
+        gap = logged[metric] - values["sampled_mean"]
+        spread = values["sampled_std"]
+        rows.append(
+            {
+                "metric": metric,
+                "logged": logged[metric],
+                **values,
+                "z": gap / spread if spread > 0 else float("nan"),
+            }
+        )
     return pd.DataFrame(rows)

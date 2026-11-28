@@ -13,13 +13,14 @@ from latent_trainer.evaluation.context import (
     matchup,
     player_keys,
 )
-from latent_trainer.evaluation.report import build_report, order_conditions
+from latent_trainer.evaluation.report import build_report, last_ticks
 from latent_trainer.evaluation.strata import (
     across_seeds,
     overlap_summary,
     per_seed,
     readability,
     served_intervals,
+    with_time_to_end,
 )
 from latent_trainer.features.splits import ReplayRef
 
@@ -93,29 +94,30 @@ def test_game_context_refuses_missing_metadata():
         game_context("test", bundle, manifest, partial)
 
 
-def _long(n_games: int = 60, seeds=(1, 2), minutes=(2.0, 3.0)) -> pd.DataFrame:
-    """Synthetic long table: games ``>= n_games // 2`` stop before the last minute."""
+def _long(n_games: int = 120, seeds=(1, 2), n_ticks_long: int = 30) -> pd.DataFrame:
+    """Synthetic per-tick table: half the games last 30 ticks of 30 s, half 10."""
     rng = np.random.default_rng(0)
     labels = rng.integers(0, 2, n_games)
     rows = []
-    timed = [(f"{m:g}min", m) for m in minutes]
     for seed in seeds:
-        for condition, crop in [("full", np.nan), *timed]:
-            for g in range(n_games):
-                if crop == minutes[-1] and g >= n_games // 2:
-                    continue
+        for g in range(n_games):
+            n_ticks = n_ticks_long if g < n_games // 2 else 10
+            for tick in range(n_ticks):
                 rows.append(
                     {
                         "seed": seed,
-                        "condition": condition,
-                        "crop_min": crop,
                         "replay_id": f"r{g}",
                         "series": f"s{g // 3}",
                         "label": labels[g],
+                        "tick": tick,
+                        "t_s": 30.0 * (tick + 1),
+                        "horizon_s": 30.0 * n_ticks,
+                        "is_last": tick == n_ticks - 1,
+                        "n_ticks": n_ticks,
                         "logit": rng.normal() + 2 * (labels[g] - 0.5),
                         "matchup": "PvT" if g % 2 else "TvZ",
                         "duration_bucket": "<10",
-                        "duration_s": 60.0 * (4 + g % 20),
+                        "duration_s": 30.0 * n_ticks + 60.0,
                         "experience_bucket": ">=200" if g % 2 else "10-49",
                         "seen_players": g % 3,
                     }
@@ -125,41 +127,45 @@ def _long(n_games: int = 60, seeds=(1, 2), minutes=(2.0, 3.0)) -> pd.DataFrame:
 
 def test_across_seeds_reports_mean_and_spread():
     """Each group gets the seeds' mean and standard deviation."""
-    seeds = per_seed(_long(), ["condition"])
-    table = across_seeds(seeds, ["condition"])
-    full = seeds[seeds["condition"] == "full"]["accuracy"]
-    row = table[table["condition"] == "full"].iloc[0]
-    assert row["accuracy_mean"] == pytest.approx(full.mean())
-    assert row["accuracy_std"] == pytest.approx(full.std(ddof=1))
-    assert row["n_seeds"] == 2
+    final = last_ticks(_long()).assign(scope="end")
+    seeds = per_seed(final, ["scope"])
+    table = across_seeds(seeds, ["scope"])
+    assert table["accuracy_mean"].iloc[0] == pytest.approx(seeds["accuracy"].mean())
+    assert table["accuracy_std"].iloc[0] == pytest.approx(seeds["accuracy"].std(ddof=1))
+    assert table["n_seeds"].iloc[0] == 2 and table["n"].iloc[0] == 120
 
 
-def test_readability_cohort_keeps_the_same_games_at_every_minute():
-    """The cohort scores only games still running at its cutoff."""
-    curve = readability(_long(), cohort_min=3.0)
+def test_readability_scores_every_tick_and_keeps_the_cohort_fixed():
+    """All running games per tick; the cohort keeps the long games only."""
+    curve = readability(_long(), cohort_min=10.0)  # 20 ticks of 30 s
     cohort = curve[curve["pool"] == "cohort"]
     everything = curve[curve["pool"] == "all"]
-    assert set(cohort["n"]) == {30.0}
-    assert everything[everything["minute"] == 2.0]["n"].iloc[0] == 60.0
+    assert set(cohort["n"]) == {60.0}
+    assert cohort["tick"].max() == 19
+    assert everything[everything["tick"] == 0]["n"].iloc[0] == 120.0
+    assert everything[everything["tick"] == 15]["n"].iloc[0] == 60.0
+    assert everything["minute"].iloc[0] == pytest.approx(0.5)
+
+
+def test_time_to_end_uses_every_tick():
+    """Every tick gets the minutes its game still ran."""
+    long = with_time_to_end(_long())
+    assert len(long) == len(_long())
+    last = long[long["is_last"]]
+    assert (last["to_end_bucket"] == "<2").all()
 
 
 def test_served_intervals_bracket_the_point_estimate():
     """The served model's intervals contain its own metric values."""
-    table = served_intervals(_long(), seed=1, by=["condition"], n_boot=100)
+    final = last_ticks(_long()).assign(scope="end")
+    table = served_intervals(final, seed=1, by=["scope"], n_boot=100)
     assert (table["accuracy_low"] <= table["accuracy"]).all()
     assert (table["accuracy"] <= table["accuracy_high"]).all()
 
 
-def test_conditions_are_ordered_whole_game_then_by_cutoff():
-    """Ten minutes sorts after five, not before it as text would."""
-    long = _long(minutes=(5.0, 10.0))
-    order = order_conditions(long)["condition"].cat.categories.tolist()
-    assert order == ["full", "5min", "10min"]
-
-
 def test_build_report_writes_tables_and_figures(tmp_path):
-    """The whole report builds from synthetic predictions."""
-    long = _long(minutes=(5.0, 10.0, 15.0, 20.0))
+    """The whole report builds from synthetic per-tick predictions."""
+    long = _long()
     profile = pd.DataFrame(
         [
             {"seed": s, "minute": m, "channel": c, "sq_sum": 1.0 + m, "n": 200}
@@ -174,7 +180,7 @@ def test_build_report_writes_tables_and_figures(tmp_path):
         .assign(series_in_train=False)
     )
     written = build_report(
-        long, profile, context, 1, tmp_path, cohort_min=20.0, n_boot=50
+        long, profile, context, 1, tmp_path, cohort_min=10.0, n_boot=50
     )
     assert {p.name for p in written} == {
         "overall.tex",
@@ -184,7 +190,7 @@ def test_build_report_writes_tables_and_figures(tmp_path):
         "time_to_end.tex",
     }
     overall = pd.read_csv(tmp_path / "tables" / "overall.csv")
-    assert overall["condition"].tolist() == ["full", "5min", "10min", "15min"]
+    assert len(overall) == 1 and int(overall["n"].iloc[0]) == 120
     for name in (
         "readability",
         "calibration",

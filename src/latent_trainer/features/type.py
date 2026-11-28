@@ -417,23 +417,18 @@ class EventSequenceDataset(Dataset):
         Fraction of each game's slices to drop from the end. Endgame slices encode
         the outcome through collapsed counters rather than actionable behaviour;
         0.0 keeps everything, by default 0.1.
-    crop : None | str | float
-        ``None`` keeps everything up to the horizon. ``"random"`` draws a cutoff
-        uniformly in ``[min_crop_s, horizon]`` seconds on every access (games
-        shorter than ``min_crop_s`` are served uncropped); the draw uses torch's
-        global RNG, which the DataLoader seeds per worker, so a seeded run is
-        reproducible. A number is a fixed cutoff in game seconds for
-        evaluation; replays whose horizon ends before it are excluded (see
+    crop : None | float
+        ``None`` keeps everything up to the horizon (the causal model trains
+        on whole games and reads every cutoff from one pass). A number is a
+        fixed cutoff in game seconds, used to check that a cut game gives the
+        same outputs; replays whose horizon ends before it are excluded (see
         ``n_excluded``), by default None.
-    min_crop_s : float
-        Shortest random cutoff in game seconds, by default 180.0.
 
     Raises
     ------
     ValueError
-        If ``slice_ticks < 1``, ``drop_tail_frac`` is outside ``[0, 1)``,
-        ``crop`` is neither None, ``"random"`` nor a positive number, or
-        ``min_crop_s < 0``.
+        If ``slice_ticks < 1``, ``drop_tail_frac`` is outside ``[0, 1)`` or
+        ``crop`` is neither None nor a positive number.
     """
 
     def __init__(
@@ -441,8 +436,7 @@ class EventSequenceDataset(Dataset):
         split: EventSplit,
         slice_ticks: int = 1,
         drop_tail_frac: float = 0.1,
-        crop: None | str | float = None,
-        min_crop_s: float = 180.0,
+        crop: None | float = None,
     ) -> None:
         if slice_ticks < 1:
             raise ValueError(f"slice_ticks must be >= 1, got {slice_ticks}")
@@ -451,18 +445,13 @@ class EventSequenceDataset(Dataset):
                 f"drop_tail_frac must be in [0.0, 1.0), got {drop_tail_frac}"
             )
         fixed_crop = isinstance(crop, (int, float)) and not isinstance(crop, bool)
-        if not (crop is None or crop == "random" or (fixed_crop and crop > 0)):
-            raise ValueError(
-                f"crop must be None, 'random' or a positive number, got {crop!r}"
-            )
-        if min_crop_s < 0:
-            raise ValueError(f"min_crop_s must be >= 0, got {min_crop_s}")
+        if not (crop is None or (fixed_crop and crop > 0)):
+            raise ValueError(f"crop must be None or a positive number, got {crop!r}")
 
         self.split = split
         self.slice_ticks = slice_ticks
         self.drop_tail_frac = drop_tail_frac
         self.crop = crop
-        self.min_crop_s = min_crop_s
 
         n_replays = len(split.labels)
         self.keep_slices = torch.empty(n_replays, dtype=torch.long)
@@ -543,17 +532,10 @@ class EventSequenceDataset(Dataset):
         Returns
         -------
         int
-            The horizon for ``crop=None``, a fresh uniform draw for
-            ``"random"``, or the fixed cutoff.
+            The horizon for ``crop=None``, otherwise the fixed cutoff.
         """
-        horizon = int(self.horizon_loops[replay])
         if self.crop is None:
-            return horizon
-        if self.crop == "random":
-            low = self.min_crop_s * GAME_LOOPS_PER_SECOND
-            if horizon <= low:
-                return horizon
-            return int(low + float(torch.rand(())) * (horizon - low))
+            return int(self.horizon_loops[replay])
         return round(float(self.crop) * GAME_LOOPS_PER_SECOND)
 
     def __len__(self) -> int:

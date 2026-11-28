@@ -1,10 +1,10 @@
 """
-Guided VAE over per-player event streams (hierarchical transformer).
+Causal guided VAE over per-player event streams (hierarchical transformer).
 
 Each player is encoded on their own (shared weights), so ``z`` describes that
 player only; the opponent enters through the race tokens and the outcome
-head. Shapes below use ``B`` replays, 2 players, ``S`` slices, ``K`` events
-per slice, ``C`` scaled stat channels and ``d`` the model width.
+head. Shapes below use ``B`` replays, 2 players, ``S`` slices (ticks), ``K``
+events per slice, ``C`` scaled stat channels and ``d`` the model width.
 
 Encoder:
 
@@ -13,17 +13,25 @@ Encoder:
 2. Event tokens: type + unit embedding + the event's offset before the end of
    its slice.
 3. Level 1 (within a slice): the stat token attends over the slice's events
-   and a learned "no events" token; plus ``log1p(event count)``.
-4. Level 2 (across slices): ``[CLS, own race, opponent race, slices...]``
-   through a pre-norm transformer, slices carrying a sinusoidal encoding of
-   their real game time; ``CLS`` gives ``mu`` and ``logvar``.
+   and a learned "no events" token; plus ``log1p(event count)``. A slice's
+   events all happen before its end, so nothing from a later tick enters.
+4. Level 2 (across slices), **causal**: ``[own race, opponent race,
+   slices...]`` through a pre-norm transformer whose mask lets slice ``t``
+   attend only to the race tokens and slices ``<= t`` (the upper triangle is
+   masked, as in text generation). Slices carry a sinusoidal encoding of
+   their real game time. Every slice's output gives that tick's ``mu`` and
+   ``logvar``: the state of the game so far, per player.
+
+So one pass gives a latent and a win probability at every tick, and the
+output at tick ``t`` never depends on anything after ``t``.
 
 Decoder: ``MLP(z, fourier(t seconds), race)`` -> the ``C`` channels at time
-``t``, so the model can be queried at any game time.
+``t``. From the latent of tick ``t`` it reconstructs that tick and earlier
+ticks, and forecasts the next tick.
 
-Outcome: an antisymmetric head on both players' supervised dims,
-``g(a, b) - g(b, a)``: swapping the players negates the logit exactly, so the
-model cannot use the player slot.
+Outcome: an antisymmetric head on both players' supervised dims at the same
+tick, ``g(a, b) - g(b, a)``: swapping the players negates the logit exactly,
+so the model cannot use the player slot.
 """
 
 from __future__ import annotations
@@ -37,7 +45,8 @@ from latent_trainer.features.channel_transform import ChannelTransform
 from latent_trainer.features.event_transform import TICK_INTERVAL_LOOPS
 from latent_trainer.features.perception_action_cycle import GAME_LOOPS_PER_SECOND
 
-N_PREFIX_TOKENS = 3  # CLS, own race, opponent race
+N_PREFIX_TOKENS = 2  # own race, opponent race
+N_RECON_PAST = 4  # earlier ticks reconstructed from each tick's latent
 
 
 def sinusoidal_time(
@@ -108,20 +117,151 @@ class PairHead(nn.Module):
         Parameters
         ----------
         x : torch.Tensor
-            Per-player features ``[B, 2, in_dim]``.
+            Per-player features ``[..., 2, in_dim]``.
 
         Returns
         -------
         torch.Tensor
-            Logits ``[B, 1]``.
+            Logits ``[..., 1]``.
         """
-        a, b = x[:, 0], x[:, 1]
+        a, b = x[..., 0, :], x[..., 1, :]
         return self.net(torch.cat([a, b], dim=-1)) - self.net(torch.cat([b, a], dim=-1))
+
+
+def pair_mask(batch: dict) -> torch.Tensor:
+    """
+    Return the ticks both players have.
+
+    The two players' slices share one tick grid (slice ``t`` of both streams
+    covers the same game time), so they are paired by index.
+
+    Parameters
+    ----------
+    batch : dict
+        Output of ``collate_event_sequences``.
+
+    Returns
+    -------
+    torch.Tensor
+        ``[B, S]`` bool.
+    """
+    mask = batch["slice_mask"]
+    return mask[:, 0] & mask[:, 1]
+
+
+def last_pair_tick(batch: dict) -> torch.Tensor:
+    """
+    Return each game's last tick that both players have.
+
+    Parameters
+    ----------
+    batch : dict
+        Output of ``collate_event_sequences``.
+
+    Returns
+    -------
+    torch.Tensor
+        ``[B]`` long slice index (0 for a game with no shared tick).
+    """
+    mask = pair_mask(batch)
+    positions = torch.arange(mask.shape[1], device=mask.device)
+    return torch.where(mask, positions, -1).amax(dim=1).clamp(min=0)
+
+
+def at_ticks(x: torch.Tensor, ticks: torch.Tensor) -> torch.Tensor:
+    """
+    Pick one tick per game from a per-tick, per-player tensor.
+
+    Parameters
+    ----------
+    x : torch.Tensor
+        ``[B, 2, S, ...]``.
+    ticks : torch.Tensor
+        ``[B]`` slice index per game.
+
+    Returns
+    -------
+    torch.Tensor
+        ``[B, 2, ...]``.
+    """
+    games = torch.arange(x.shape[0], device=x.device)
+    return x[games, :, ticks]
+
+
+def last_ticks(batch: dict) -> torch.Tensor:
+    """
+    Return each stream's last visible slice.
+
+    Parameters
+    ----------
+    batch : dict
+        Output of ``collate_event_sequences`` (possibly with slices hidden).
+
+    Returns
+    -------
+    torch.Tensor
+        ``[B, 2]`` long slice index (0 for a stream with no visible slice).
+    """
+    mask = batch["slice_mask"]
+    positions = torch.arange(mask.shape[-1], device=mask.device)
+    return torch.where(mask, positions, -1).amax(dim=-1).clamp(min=0)
+
+
+def final_state(x: torch.Tensor, batch: dict) -> torch.Tensor:
+    """
+    Read a per-tick, per-player tensor at each player's last visible slice.
+
+    This is "the game so far" for each player. For an uncut pair both players
+    end at the same tick; when one player's last slices are hidden (minute
+    occlusion), each is still read at their own last visible slice, so hiding
+    one player's data never moves the other's reading time.
+
+    Parameters
+    ----------
+    x : torch.Tensor
+        ``[B, 2, S, ...]``.
+    batch : dict
+        The batch ``x`` was computed from.
+
+    Returns
+    -------
+    torch.Tensor
+        ``[B, 2, ...]``.
+    """
+    last = last_ticks(batch)
+    games = torch.arange(x.shape[0], device=x.device).unsqueeze(1)
+    players = torch.arange(x.shape[1], device=x.device).unsqueeze(0)
+    return x[games, players, last]
+
+
+def causal_mask(n_slices: int, device: torch.device) -> torch.Tensor:
+    """
+    Return the level-2 attention mask: ``True`` where attention is blocked.
+
+    The race tokens see only each other; slice ``t`` sees the race tokens and
+    slices ``0 .. t``.
+
+    Parameters
+    ----------
+    n_slices : int
+        Slices in the batch.
+    device : torch.device
+        Device of the mask.
+
+    Returns
+    -------
+    torch.Tensor
+        ``[P + S, P + S]`` bool with ``P = N_PREFIX_TOKENS``.
+    """
+    size = N_PREFIX_TOKENS + n_slices
+    blocked = torch.ones(size, size, dtype=torch.bool, device=device).triu(1)
+    blocked[:N_PREFIX_TOKENS, N_PREFIX_TOKENS:] = True
+    return blocked
 
 
 class suEventGuidedVAE(nn.Module):
     """
-    Hierarchical transformer guided VAE over per-player event streams.
+    Causal hierarchical transformer guided VAE over per-player event streams.
 
     Parameters
     ----------
@@ -207,8 +347,7 @@ class suEventGuidedVAE(nn.Module):
         self.count_proj = nn.Linear(1, d_model)
         self.slice_norm = nn.LayerNorm(d_model)
 
-        # Level 2: prefix tokens, then slices with their game time.
-        self.cls_token = nn.Parameter(torch.zeros(1, 1, d_model))
+        # Level 2: race tokens, then slices with their game time (causal).
         self.race_emb = nn.Embedding(n_races, d_model)
         self.role_emb = nn.Embedding(2, d_model)  # 0 = own race, 1 = opponent
         layer = nn.TransformerEncoderLayer(
@@ -370,7 +509,7 @@ class suEventGuidedVAE(nn.Module):
 
     def _encode(self, batch: dict) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """
-        Encode both players and keep the scaled slice stats for the decoder.
+        Encode both players at every tick and keep the scaled slice stats.
 
         Parameters
         ----------
@@ -380,8 +519,9 @@ class suEventGuidedVAE(nn.Module):
         Returns
         -------
         tuple[torch.Tensor, torch.Tensor, torch.Tensor]
-            ``mu``, ``logvar`` ``[B, 2, latent_dim]`` and slice stats
-            ``[B, 2, S, C]``.
+            ``mu``, ``logvar`` ``[B, 2, S, latent_dim]`` (tick ``t`` from
+            slices ``<= t`` only; meaningless at padded slices) and slice
+            stats ``[B, 2, S, C]``.
         """
         tokens, slice_stats = self._slice_tokens(batch)
         batch_size, n_players, n_slices, width = tokens.shape
@@ -390,8 +530,7 @@ class suEventGuidedVAE(nn.Module):
 
         own = self.race_emb(batch["race"]) + self.role_emb.weight[0]
         opponent = self.race_emb(batch["race"].flip(1)) + self.role_emb.weight[1]
-        cls = self.cls_token.expand(batch_size, n_players, width)
-        prefix = torch.stack([cls, own, opponent], dim=2)  # [B, 2, 3, d]
+        prefix = torch.stack([own, opponent], dim=2).to(tokens.dtype)  # [B, 2, 2, d]
         sequence = torch.cat([prefix, tokens], dim=2).reshape(
             batch_size * n_players, N_PREFIX_TOKENS + n_slices, width
         )
@@ -409,15 +548,19 @@ class suEventGuidedVAE(nn.Module):
             dim=2,
         ).reshape(batch_size * n_players, N_PREFIX_TOKENS + n_slices)
 
-        hidden = self.encoder(sequence, src_key_padding_mask=padding)
-        stats = self.to_latent(self.out_norm(hidden[:, 0]))
-        stats = stats.reshape(batch_size, n_players, 2 * self.latent_dim)
+        hidden = self.encoder(
+            sequence,
+            mask=causal_mask(n_slices, tokens.device),
+            src_key_padding_mask=padding,
+        )
+        stats = self.to_latent(self.out_norm(hidden[:, N_PREFIX_TOKENS:]))
+        stats = stats.reshape(batch_size, n_players, n_slices, 2 * self.latent_dim)
         mu, logvar = stats.split(self.latent_dim, dim=-1)
         return mu, torch.clamp(logvar, min=-20, max=2), slice_stats
 
     def encode(self, batch: dict) -> tuple[torch.Tensor, torch.Tensor]:
         """
-        Encode both players into their latent posteriors.
+        Encode both players into their latent posteriors at every tick.
 
         Parameters
         ----------
@@ -427,8 +570,9 @@ class suEventGuidedVAE(nn.Module):
         Returns
         -------
         tuple[torch.Tensor, torch.Tensor]
-            ``mu`` and ``logvar`` ``[B, 2, latent_dim]``; ``logvar`` clamped to
-            ``[-20, 2]``.
+            ``mu`` and ``logvar`` ``[B, 2, S, latent_dim]``; ``logvar``
+            clamped to ``[-20, 2]``. Use :func:`at_ticks` with
+            :func:`last_pair_tick` for one state per game.
         """
         mu, logvar, _ = self._encode(batch)
         return mu, logvar
@@ -485,6 +629,36 @@ class suEventGuidedVAE(nn.Module):
         )
         return self.decoder(features)
 
+    def decode_ticks(
+        self, z: torch.Tensor, batch: dict, query: torch.Tensor
+    ) -> torch.Tensor:
+        """
+        Decode each tick's latent at other ticks of the same stream.
+
+        Parameters
+        ----------
+        z : torch.Tensor
+            Latents ``[B, 2, S, latent_dim]``.
+        batch : dict
+            Output of ``collate_event_sequences``.
+        query : torch.Tensor
+            ``[B, 2, S, Q]`` slice indices to decode at, per tick.
+
+        Returns
+        -------
+        torch.Tensor
+            Scaled channels ``[B, 2, S, Q, C]``.
+        """
+        batch_size, n_players, n_slices, latent = z.shape
+        n_query = query.shape[-1]
+        loops = batch["slice_loops"].unsqueeze(2).expand(-1, -1, n_slices, -1)
+        seconds = torch.gather(loops, 3, query).float() / GAME_LOOPS_PER_SECOND
+        race = batch["race"].unsqueeze(2).expand(-1, -1, n_slices)
+        out = self.decode(
+            z.reshape(-1, latent), seconds.reshape(-1, n_query), race.reshape(-1)
+        )
+        return out.reshape(batch_size, n_players, n_slices, n_query, -1)
+
     def cls(self, z: torch.Tensor) -> torch.Tensor:
         """
         Return the logit that player 1 wins from both players' supervised dims.
@@ -492,18 +666,79 @@ class suEventGuidedVAE(nn.Module):
         Parameters
         ----------
         z : torch.Tensor
-            Latents ``[B, 2, latent_dim]``.
+            Latents ``[..., 2, latent_dim]``, e.g. ``[B, 2, L]`` for one state
+            per game; per-tick latents ``[B, 2, S, L]`` go through
+            :meth:`tick_logits`.
 
         Returns
         -------
         torch.Tensor
-            Logits ``[B, 1]``.
+            Logits ``[..., 1]``.
         """
-        return self.outcome_head(z[:, :, : self.supervised_dim])
+        return self.outcome_head(z[..., : self.supervised_dim])
+
+    def tick_logits(self, z: torch.Tensor) -> torch.Tensor:
+        """
+        Return the logit that player 1 wins after every tick.
+
+        Parameters
+        ----------
+        z : torch.Tensor
+            Per-tick latents ``[B, 2, S, latent_dim]``.
+
+        Returns
+        -------
+        torch.Tensor
+            Logits ``[B, S]`` (meaningless where :func:`pair_mask` is False).
+        """
+        return self.cls(z.transpose(1, 2))[..., 0]
+
+    def recon_queries(self, batch: dict) -> tuple[torch.Tensor, torch.Tensor]:
+        """
+        Choose which ticks each tick's latent reconstructs.
+
+        Query 0 is the tick itself, the next :data:`N_RECON_PAST` are earlier
+        ticks (random while training, evenly spaced otherwise, so validation
+        is deterministic) and the last is the next tick: the forecast, which
+        the latent of tick ``t`` has never seen.
+
+        Parameters
+        ----------
+        batch : dict
+            Output of ``collate_event_sequences``.
+
+        Returns
+        -------
+        tuple[torch.Tensor, torch.Tensor]
+            Query slice indices ``[B, 2, S, Q]`` and their validity mask
+            (earlier ticks need ``t > 0``; the forecast needs a real next
+            tick).
+        """
+        mask = batch["slice_mask"]
+        batch_size, n_players, n_slices = mask.shape
+        device = mask.device
+        ticks = torch.arange(n_slices, device=device).view(1, 1, -1, 1)
+        ticks = ticks.expand(batch_size, n_players, -1, 1)
+        if self.training:
+            fraction = torch.rand(
+                batch_size, n_players, n_slices, N_RECON_PAST, device=device
+            )
+        else:
+            fraction = (torch.arange(N_RECON_PAST, device=device) + 0.5) / N_RECON_PAST
+            fraction = fraction.expand(batch_size, n_players, n_slices, -1)
+        past = (fraction * ticks).long()  # in [0, t) for t > 0
+        following = (ticks + 1).clamp(max=n_slices - 1)
+        query = torch.cat([ticks, past, following], dim=-1)
+
+        here = mask.unsqueeze(-1)
+        past_ok = (here & (ticks > 0)).expand(-1, -1, -1, N_RECON_PAST)
+        next_real = torch.cat([mask[..., 1:], torch.zeros_like(mask[..., :1])], dim=-1)
+        valid = torch.cat([here, past_ok, here & next_real.unsqueeze(-1)], dim=-1)
+        return query, valid
 
     def forward(self, batch: dict) -> dict[str, torch.Tensor]:
         """
-        Encode, sample, reconstruct every observed slice and predict the outcome.
+        Encode and sample per tick, reconstruct and forecast, predict the outcome.
 
         Parameters
         ----------
@@ -513,25 +748,29 @@ class suEventGuidedVAE(nn.Module):
         Returns
         -------
         dict[str, torch.Tensor]
-            ``mu``, ``logvar``, ``z`` ``[B, 2, L]``; ``recon`` and ``target``
-            ``[B, 2, S, C]``; ``slice_mask`` ``[B, 2, S]``; ``logit`` ``[B, 1]``.
+            ``mu``, ``logvar``, ``z`` ``[B, 2, S, L]``; ``recon`` and
+            ``target`` ``[B, 2, S, Q, C]`` with ``recon_valid``
+            ``[B, 2, S, Q]`` (the last query is the next-tick forecast);
+            ``slice_mask`` ``[B, 2, S]``; ``pair_mask`` and ``logit``
+            ``[B, S]``.
         """
         mu, logvar, slice_stats = self._encode(batch)
         z = self.reparameterize(mu, logvar)
-        batch_size, n_players, latent = z.shape
-        n_slices = slice_stats.shape[2]
-        seconds = batch["slice_loops"].float() / GAME_LOOPS_PER_SECOND
-        recon = self.decode(
-            z.reshape(batch_size * n_players, latent),
-            seconds.reshape(batch_size * n_players, n_slices),
-            batch["race"].reshape(batch_size * n_players),
-        ).reshape(batch_size, n_players, n_slices, -1)
+        query, valid = self.recon_queries(batch)
+        recon = self.decode_ticks(z, batch, query)
+        n_slices, n_channels = slice_stats.shape[2], slice_stats.shape[3]
+        stats = slice_stats.unsqueeze(2).expand(-1, -1, n_slices, -1, -1)
+        target = torch.gather(
+            stats, 3, query.unsqueeze(-1).expand(-1, -1, -1, -1, n_channels)
+        )
         return {
             "mu": mu,
             "logvar": logvar,
             "z": z,
             "recon": recon,
-            "target": slice_stats,
+            "target": target,
+            "recon_valid": valid,
             "slice_mask": batch["slice_mask"],
-            "logit": self.cls(z),
+            "pair_mask": pair_mask(batch),
+            "logit": self.tick_logits(z),
         }

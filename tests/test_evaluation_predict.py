@@ -1,4 +1,4 @@
-"""Tests for per-game prediction and the validation cross-check."""
+"""Tests for per-tick prediction and the validation cross-check."""
 
 import functools
 
@@ -14,7 +14,7 @@ from latent_trainer.evaluation.crosscheck import (
     replicate_validation,
     replicate_with_draws,
 )
-from latent_trainer.evaluation.predict import Condition, conditions, predict_event
+from latent_trainer.evaluation.predict import final_ticks, predict_ticks
 from latent_trainer.features.data_utils import collate_event_sequences
 from latent_trainer.features.event_transform import (
     EVENT_TYPE_NAMES,
@@ -24,7 +24,6 @@ from latent_trainer.features.event_transform import (
     PlayerEventStreams,
     ReplayEventSample,
 )
-from latent_trainer.features.perception_action_cycle import GAME_LOOPS_PER_SECOND
 from latent_trainer.features.preprocess_events import _flatten_split
 from latent_trainer.features.type import EventSequenceDataset, EventSplit
 from latent_trainer.models.lightning.lit_event_guided_vae import LitEventGuidedVAE
@@ -88,55 +87,43 @@ def _model(split: EventSplit) -> LitEventGuidedVAE:
     return model.fit_input_transform(split.stat_values).eval()
 
 
-def _full(model, split, **kwargs):
-    return predict_event(model, split, IDS, Condition("full", None), CPU, **kwargs)
+def _ticks(model, split, **kwargs):
+    return predict_ticks(model, split, IDS, CPU, **kwargs)
 
 
-def test_conditions_are_named_like_the_validation_tags():
-    """Condition names and crops match the training-time tags."""
-    conds = conditions([5.0, 10.0])
-    assert [c.name for c in conds] == ["full", "5min", "10min"]
-    assert [c.crop_s for c in conds] == [None, 300.0, 600.0]
-
-
-def test_one_row_per_game_with_ids_in_split_order():
-    """One row per game, in split order, with its batch index."""
+def test_one_row_per_tick_in_split_order():
+    """Every game appears once per tick, in split order, ending with its last tick."""
     split = _split()
-    frame = _full(_model(split), split, batch_size=3)
-    assert frame["replay_id"].tolist() == IDS
-    assert frame["label"].tolist() == [i % 2 for i in range(8)]
-    assert frame["batch"].tolist() == [0, 0, 0, 1, 1, 1, 2, 2]
-    assert np.allclose(frame["p_win"], 1 / (1 + np.exp(-frame["logit"])))
-
-
-def test_fixed_cutoff_keeps_only_games_that_reach_it():
-    """A fixed cutoff drops games whose horizon ends before it."""
-    split = _split()
-    cutoff_s = 14 * 160 / GAME_LOOPS_PER_SECOND  # tick 14: replays with >= 15 ticks
-    frame = predict_event(_model(split), split, IDS, Condition("t", cutoff_s), CPU)
-    assert frame["replay_id"].tolist() == IDS[5:]
-    assert (frame["horizon_s"] >= cutoff_s - 1e-9).all()
+    ticks = _ticks(_model(split), split, batch_size=3)
+    per_game = ticks.groupby("replay_id", sort=False).size()
+    assert per_game.index.tolist() == IDS
+    assert per_game.tolist() == [10 + i for i in range(8)]
+    assert (ticks["n_ticks"] == ticks["replay_id"].map(per_game)).all()
+    final = final_ticks(ticks)
+    assert final["replay_id"].tolist() == IDS
+    assert final["label"].tolist() == [i % 2 for i in range(8)]
+    assert (final["t_s"] == final["horizon_s"]).all()
+    assert np.allclose(ticks["p_win"], 1 / (1 + np.exp(-ticks["logit"])))
 
 
 def test_mu_predictions_are_deterministic_and_draws_are_seeded():
     """Mu logits ignore the seed; draws repeat per seed."""
     split = _split()
     model = _model(split)
-    first = _full(model, split, n_samples=2, seed=1)
-    again = _full(model, split, n_samples=2, seed=1)
-    other = _full(model, split, n_samples=2, seed=2)
+    first = _ticks(model, split, n_samples=2, seed=1)
+    again = _ticks(model, split, n_samples=2, seed=1)
+    other = _ticks(model, split, n_samples=2, seed=2)
     assert np.array_equal(first["logit"], other["logit"])
     assert np.array_equal(first["logit_s0"], again["logit_s0"])
     assert not np.array_equal(first["logit_s0"], other["logit_s0"])
 
 
 def test_replication_matches_the_models_own_validation_step(monkeypatch):
-    """With z = mu, the pipeline must give validation_step's exact numbers."""
+    """With z = mu, the tick table gives validation_step's exact numbers."""
     split = _split()
     model = _model(split)
     monkeypatch.setattr(model.model, "reparameterize", lambda mu, logvar: mu)
 
-    model.val_tags = ["full"]
     model.on_validation_epoch_start()
     loader = DataLoader(
         EventSequenceDataset(split, slice_ticks=1, drop_tail_frac=0.0),
@@ -146,13 +133,10 @@ def test_replication_matches_the_models_own_validation_step(monkeypatch):
     with torch.no_grad():
         for index, batch in enumerate(loader):
             model.validation_step(batch, index)
-    sums = model._val_sums["full"]
-    n = sums["n"]
+    sums = model._val_sums
+    n = float(sums["n"])
 
-    replicated = replicate_validation(
-        _full(model, split, batch_size=3), model.kl_beta, draw=None
-    )
-    assert replicated["vae_loss"] == pytest.approx(float(sums["vae"]) / n, rel=1e-5)
+    replicated = replicate_validation(_ticks(model, split, batch_size=3), draw=None)
     assert replicated["cls_loss"] == pytest.approx(float(sums["cls"]) / n, rel=1e-5)
     assert replicated["acc"] == pytest.approx(float(sums["correct"]) / n * 100)
 
@@ -166,23 +150,19 @@ def test_logged_validation_reads_the_checkpoint_epoch(tmp_path):
         client.log_metric(run_id, "epoch", epoch, step=step)
         if acc is None:
             continue
-        for key, value in (
-            ("val_acc", acc),
-            ("val_cls_loss", 0.5),
-            ("val_vae_loss", 0.3),
-        ):
-            client.log_metric(run_id, f"{key}full", value, step=step)
-    assert logged_validation(client, run_id, 1, ["full"])["full"]["acc"] == 80.0
+        for key, value in (("val_acc", acc), ("val_cls_loss", 0.5)):
+            client.log_metric(run_id, key, value, step=step)
+    assert logged_validation(client, run_id, 1)["acc"] == 80.0
     with pytest.raises(LookupError):
-        logged_validation(client, run_id, 2, ["full"])
+        logged_validation(client, run_id, 2)
 
 
 def test_compare_reports_the_gap_in_draw_spreads():
     """Logged values equal to the draw mean give z = 0."""
     split = _split()
-    frame = _full(_model(split), split, n_samples=3)
-    replicated = {"full": replicate_with_draws(frame, 0.5, n_draws=3)}
-    logged = {"full": {k: v["sampled_mean"] for k, v in replicated["full"].items()}}
+    ticks = _ticks(_model(split), split, n_samples=3)
+    replicated = replicate_with_draws(ticks, n_draws=3)
+    logged = {k: v["sampled_mean"] for k, v in replicated.items()}
     table = compare(logged, replicated)
-    assert set(table["metric"]) == {"acc", "cls_loss", "vae_loss"}
+    assert set(table["metric"]) == {"acc", "cls_loss"}
     assert np.allclose(table["z"].fillna(0.0), 0.0)

@@ -19,7 +19,10 @@ collated batch or forward hooks:
   modules, and the hooks would never fire.
 
 Targets are logits *for a chosen player*: multiply the "player 0 wins" logit
-by :func:`player_sign` (player 0 is the cache's player 1).
+by :func:`player_sign` (player 0 is the cache's player 1). The model is
+causal, so the outcome is read from each player's latent at their last
+visible slice (:func:`~latent_trainer.models.event_guided_vae.final_state`):
+hiding later slices is exactly cutting the game there.
 """
 
 from __future__ import annotations
@@ -32,7 +35,12 @@ import torch
 from torch import nn
 
 from latent_trainer.features.perception_action_cycle import GAME_LOOPS_PER_SECOND
-from latent_trainer.models.event_guided_vae import N_PREFIX_TOKENS, suEventGuidedVAE
+from latent_trainer.models.event_guided_vae import (
+    N_PREFIX_TOKENS,
+    final_state,
+    last_ticks,
+    suEventGuidedVAE,
+)
 
 
 def player_sign(player: torch.Tensor) -> torch.Tensor:
@@ -72,7 +80,7 @@ def winner_index(label: torch.Tensor) -> torch.Tensor:
 @torch.no_grad()
 def outcome_logits(vae: suEventGuidedVAE, batch: dict) -> torch.Tensor:
     """
-    Logit that player 0 wins, from the posterior means (deterministic).
+    Logit that player 0 wins after each player's last visible slice (``mu``).
 
     Parameters
     ----------
@@ -87,7 +95,7 @@ def outcome_logits(vae: suEventGuidedVAE, batch: dict) -> torch.Tensor:
         ``[B]`` float32 logits.
     """
     mu, _ = vae.encode(batch)
-    return vae.cls(mu)[:, 0].float()
+    return vae.cls(final_state(mu, batch))[:, 0].float()
 
 
 def slice_minutes(batch: dict) -> torch.Tensor:
@@ -302,7 +310,8 @@ def integrated_gradients(
         return current[0]
 
     def signed_logit() -> torch.Tensor:
-        return vae.cls(vae.encode(batch)[0])[:, 0].float() * sign
+        mu = vae.encode(batch)[0]
+        return vae.cls(final_state(mu, batch))[:, 0].float() * sign
 
     handle = vae.transform.register_forward_hook(hook)
     try:
@@ -427,7 +436,7 @@ def attention_rollout(layer_weights: list[torch.Tensor]) -> torch.Tensor:
     Returns
     -------
     torch.Tensor
-        ``[N, T, T]``; row 0 is how much the summary (CLS) token draws on each
+        ``[N, T, T]``; row ``i`` is how much token ``i`` draws on each
         input token.
 
     Raises
@@ -448,7 +457,10 @@ def attention_rollout(layer_weights: list[torch.Tensor]) -> torch.Tensor:
 
 def slice_rollout(layer_weights: list[torch.Tensor], batch: dict) -> torch.Tensor:
     """
-    Return the summary token's rollout weight on each slice, per stream.
+    Return the last visible slice's rollout weight on each slice, per stream.
+
+    The outcome is read at each stream's last visible slice, so its row of
+    the rollout says how much that reading draws on each earlier slice.
 
     Parameters
     ----------
@@ -463,8 +475,11 @@ def slice_rollout(layer_weights: list[torch.Tensor], batch: dict) -> torch.Tenso
         ``[B, 2, S]``; sums to 1 over each stream's real slices, 0 elsewhere.
     """
     batch_size, n_players, n_slices = batch["slice_mask"].shape
-    cls_row = attention_rollout(layer_weights)[:, 0, N_PREFIX_TOKENS:]
-    weights = cls_row.reshape(batch_size, n_players, n_slices)
+    rollout = attention_rollout(layer_weights)  # [B*2, P+S, P+S]
+    rows = N_PREFIX_TOKENS + last_ticks(batch).reshape(-1)
+    streams = torch.arange(rollout.shape[0], device=rollout.device)
+    last_row = rollout[streams, rows, N_PREFIX_TOKENS:]
+    weights = last_row.reshape(batch_size, n_players, n_slices)
     weights = weights * batch["slice_mask"]
     return weights / weights.sum(dim=-1, keepdim=True).clamp(min=1e-12)
 

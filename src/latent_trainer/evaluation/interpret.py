@@ -835,7 +835,7 @@ def attention_attribution(
         Model seed.
     rows : _Rows
         Receives ``seed, game, player, is_target, minute, rollout`` (the
-        summary token's rollout weight summed per minute).
+        last slice's rollout weight summed per minute).
     events : _EventSums
         Running level-1 sums.
     vocab_sizes : tuple[int, int]

@@ -1,10 +1,11 @@
 """
 One training run of the event-stream guided VAE.
 
-Used by every stage (search, confirm, final). Training draws random prefix
-crops; validation runs the validation split once per setting, the whole game
-and each fixed cutoff, so ``val_objective`` is deterministic. The test split
-is never passed in.
+Used by every stage (search, confirm, final). The model is causal, so both
+training and validation read whole games (minus the dropped tail) and score
+every tick, each game weighted equally, so ``val_objective`` is
+deterministic and singles out no game time. The test split is never passed
+in.
 """
 
 from __future__ import annotations
@@ -85,23 +86,6 @@ class GpuMemoryMonitor(Callback):
         )
 
 
-def validation_tags(cutoffs_min: Sequence[float]) -> list[str]:
-    """
-    Name the validation settings: the whole game, then each cutoff.
-
-    Parameters
-    ----------
-    cutoffs_min : Sequence[float]
-        Fixed cutoffs in game minutes.
-
-    Returns
-    -------
-    list[str]
-        E.g. ``["full", "5min", "10min", "15min"]``.
-    """
-    return ["full", *[f"{cutoff:g}min" for cutoff in cutoffs_min]]
-
-
 def search_subset(n_train: int, fraction: float, seed: int) -> list[int]:
     """
     Choose the fixed, seeded subset of training replays used by search trials.
@@ -138,9 +122,9 @@ def make_loaders(
     config: ExperimentConfig,
     seed: int,
     train_indices: list[int] | None = None,
-) -> tuple[DataLoader, list[DataLoader], list[str]]:
+) -> tuple[DataLoader, list[DataLoader]]:
     """
-    Build the training loader and one validation loader per setting.
+    Build the training loader and the validation loader (whole games).
 
     Only ``bundle.train`` and ``bundle.val`` are read.
 
@@ -149,8 +133,7 @@ def make_loaders(
     bundle : EventDataBundle
         Loaded events cache.
     params : dict
-        Trial configuration (``batch_size``, ``min_crop_s``,
-        ``max_events_per_slice``).
+        Trial configuration (``batch_size``, ``max_events_per_slice``).
     config : ExperimentConfig
         Run configuration (slices, tail, cutoffs, workers).
     seed : int
@@ -160,8 +143,8 @@ def make_loaders(
 
     Returns
     -------
-    tuple[DataLoader, list[DataLoader], list[str]]
-        Training loader, validation loaders and their tags.
+    tuple[DataLoader, list[DataLoader]]
+        Training loader and the validation loader (in a list).
     """
     collate = functools.partial(
         collate_event_sequences, max_events_per_slice=params["max_events_per_slice"]
@@ -170,9 +153,7 @@ def make_loaders(
         "slice_ticks": config.slice_ticks,
         "drop_tail_frac": config.drop_tail_frac,
     }
-    train_set: Dataset = EventSequenceDataset(
-        bundle.train, crop="random", min_crop_s=params["min_crop_s"], **common
-    )
+    train_set: Dataset = EventSequenceDataset(bundle.train, crop=None, **common)
     if train_indices is not None:
         train_set = Subset(train_set, train_indices)
     # Workers only for training: they prepare the next batch while the GPU
@@ -188,20 +169,15 @@ def make_loaders(
         persistent_workers=config.num_workers > 0,
         pin_memory=config.num_workers > 0 and torch.cuda.is_available(),
     )
-    val_sets = [EventSequenceDataset(bundle.val, crop=None, **common)] + [
-        EventSequenceDataset(bundle.val, crop=cutoff * 60.0, **common)
-        for cutoff in config.val_cutoffs_min
-    ]
     val_loaders = [
         DataLoader(
-            dataset,
-            batch_size=max(params["batch_size"], 64),
+            EventSequenceDataset(bundle.val, crop=None, **common),
+            batch_size=params["batch_size"],
             shuffle=False,
             collate_fn=collate,
         )
-        for dataset in val_sets
     ]
-    return train_loader, val_loaders, validation_tags(config.val_cutoffs_min)
+    return train_loader, val_loaders
 
 
 def build_model(
@@ -239,9 +215,7 @@ def build_model(
         data_config={
             "slice_ticks": config.slice_ticks,
             "drop_tail_frac": config.drop_tail_frac,
-            "min_crop_s": params["min_crop_s"],
             "max_events_per_slice": params["max_events_per_slice"],
-            "val_cutoffs_min": list(config.val_cutoffs_min),
             "batch_size": params["batch_size"],
         },
         objective_weights=dict(config.hpo_objective_weights),
@@ -302,7 +276,7 @@ def train_event_guided_run(
     params : dict
         Trial configuration (model and data keys of the search space).
     seed : int
-        Seed of initialisation, crops and shuffling.
+        Seed of initialisation, sampling and shuffling.
     run_name : str
         MLflow run name (and checkpoint folder name in ``final`` mode).
     mode : str
@@ -333,11 +307,10 @@ def train_event_guided_run(
         raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
     pl.seed_everything(seed, workers=True)
 
-    train_loader, val_loaders, tags = make_loaders(
+    train_loader, val_loaders = make_loaders(
         bundle, params, config, seed, train_indices
     )
     model = build_model(bundle, params, config, steps_per_epoch=len(train_loader))
-    model.val_tags = tags
     compile_if_requested(model, config)
 
     logged = {

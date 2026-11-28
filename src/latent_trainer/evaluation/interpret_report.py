@@ -90,7 +90,7 @@ def time_profiles(tables: dict[str, pd.DataFrame]) -> pd.DataFrame:
     Summarise importance by position in the game, per method and role.
 
     Occlusion is the mean contribution of one player-minute; attention and
-    gradients are each game's share of the summary token's rollout weight and
+    gradients are each game's share of the last slice's rollout weight and
     of the absolute attributions, so all three are comparable across games.
 
     Parameters

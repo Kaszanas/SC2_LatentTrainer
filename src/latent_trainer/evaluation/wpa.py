@@ -1,17 +1,16 @@
 """
-Win-probability curves of the event model, tick by tick (feedback probe, part 1).
+Win-probability curves of the event model, tick by tick (feedback probe).
 
 Following Win Probability Added (Xenopoulos et al., 2020), the model's
-probability that player 0 wins is recomputed after every slice of the game,
-from the game so far. Prefixes are not re-cropped: each game is collated once
-and the slices after the prefix are hidden from the encoder, which gives the
-same logits as cropping (see ``test_dropping_the_tail_equals_cropping_the_game``).
+probability that player 0 wins after every slice of the game, from the game
+so far. The model is causal, so one pass over the whole game gives every
+step: the latent of tick ``t`` depends only on slices ``<= t``.
 
 The encoder reads each player's stream on its own and only the classifier
 combines the two latents, so the change over one step can be split between the
-players without extra passes. With ``v(A)`` the logit when the players in
-``A`` have advanced to the new step and the others have not, the exact
-two-player Shapley shares are::
+players from the same pass. With ``v(A)`` the logit when the players in ``A``
+have advanced to the new step and the others have not, the exact two-player
+Shapley shares are::
 
     phi_0 = ((v({0}) - v({})) + (v({0, 1}) - v({1}))) / 2
     phi_1 = ((v({1}) - v({})) + (v({0, 1}) - v({0}))) / 2
@@ -33,13 +32,12 @@ import pandas as pd
 import torch
 from torch.utils.data import DataLoader, Subset
 
-from latent_trainer.evaluation.attribution import drop_slices
 from latent_trainer.evaluation.metrics import sigmoid
 from latent_trainer.evaluation.predict import autocast_context
 from latent_trainer.features.data_utils import collate_event_sequences
 from latent_trainer.features.perception_action_cycle import GAME_LOOPS_PER_SECOND
 from latent_trainer.features.type import EventSequenceDataset, EventSplit
-from latent_trainer.models.event_guided_vae import suEventGuidedVAE
+from latent_trainer.models.event_guided_vae import pair_mask, suEventGuidedVAE
 from latent_trainer.models.lightning.lit_event_guided_vae import LitEventGuidedVAE
 
 LOST_ARMY_CHANNELS: tuple[str, ...] = ("mineralsLostArmy", "vespeneLostArmy")
@@ -47,96 +45,12 @@ UNIT_DIED = "UnitDied"
 SCALES: tuple[str, ...] = ("prob", "logit")
 
 
-def prefix_loops(slice_loops: torch.Tensor, slice_mask: torch.Tensor) -> torch.Tensor:
-    """
-    Return the end loops of a game's steps: every distinct slice end, sorted.
-
-    Parameters
-    ----------
-    slice_loops : torch.Tensor
-        ``[2, S]`` loop of each slice's last tick.
-    slice_mask : torch.Tensor
-        ``[2, S]`` real slices.
-
-    Returns
-    -------
-    torch.Tensor
-        ``[n]`` sorted loops; step ``j`` shows every slice ending at or before
-        ``loops[j]``.
-    """
-    return torch.unique(slice_loops[slice_mask])
-
-
-def visible_slices(
-    slice_loops: torch.Tensor, slice_mask: torch.Tensor, loops: torch.Tensor
-) -> torch.Tensor:
-    """
-    Return which slices each prefix shows.
-
-    Parameters
-    ----------
-    slice_loops : torch.Tensor
-        ``[2, S]`` loop of each slice's last tick.
-    slice_mask : torch.Tensor
-        ``[2, S]`` real slices.
-    loops : torch.Tensor
-        ``[n]`` prefix end loops.
-
-    Returns
-    -------
-    torch.Tensor
-        ``[n, 2, S]`` bool; True for real slices ending at or before the
-        prefix's loop.
-    """
-    return slice_mask.unsqueeze(0) & (slice_loops.unsqueeze(0) <= loops.view(-1, 1, 1))
-
-
-def prefix_batch(batch: dict, game: int, visible: torch.Tensor) -> dict:
-    """
-    Copy one game of a collated batch once per prefix, hiding later slices.
-
-    Level 1 runs only on the visible slices (``slice_valid_index`` is rebuilt
-    from the reduced mask); hidden slices are padding at level 2, so the
-    result is the same as building their tokens and ignoring them.
-
-    Parameters
-    ----------
-    batch : dict
-        Collated batch.
-    game : int
-        Position of the game in the batch.
-    visible : torch.Tensor
-        ``[n, 2, S]`` slices each copy may show.
-
-    Returns
-    -------
-    dict
-        A batch of ``n`` copies of the game.
-    """
-    index = torch.full(
-        (visible.shape[0],), game, dtype=torch.long, device=visible.device
-    )
-    copies = {
-        key: value.index_select(0, index)
-        for key, value in batch.items()
-        if key != "slice_valid_index"
-    }
-    copies = drop_slices(copies, copies["slice_mask"] & ~visible)
-    copies["slice_valid_index"] = copies["slice_mask"].reshape(-1).nonzero()[:, 0]
-    return copies
-
-
 @torch.no_grad()
-def game_logits(
-    vae: suEventGuidedVAE,
-    batch: dict,
-    game: int,
-    chunk: int,
-    autocast: torch.autocast,
-    slice_budget: int = 8192,
-) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+def batch_logits(
+    vae: suEventGuidedVAE, batch: dict, autocast: torch.autocast
+) -> dict[str, torch.Tensor]:
     """
-    Logits of one game after every step, with each player advanced alone.
+    Logits of every game after every tick, with each player advanced alone.
 
     Parameters
     ----------
@@ -144,50 +58,26 @@ def game_logits(
         Model in eval mode.
     batch : dict
         Collated batch on the model's device.
-    game : int
-        Position of the game in the batch.
-    chunk : int
-        Most prefixes encoded per forward pass.
     autocast : torch.autocast
-        Precision context of the forward passes.
-    slice_budget : int
-        Most padded slices (copies x players x batch slices) per forward
-        pass. Every copy carries the batch's full slice and event buffers,
-        so long games get fewer copies per pass, by default 8192.
+        Precision context of the forward pass.
 
     Returns
     -------
-    tuple[torch.Tensor, dict[str, torch.Tensor]]
-        The step end loops ``[n]`` and the "player 0 wins" logits ``[n]``:
-        ``both`` (both players at step ``j``), ``p0_only`` (player 0 at ``j``,
-        player 1 at ``j - 1``) and ``p1_only``; the last two are NaN at
-        step 0.
+    dict[str, torch.Tensor]
+        "Player 0 wins" logits ``[B, S]``: ``both`` (both players at tick
+        ``t``), ``p0_only`` (player 0 at ``t``, player 1 at ``t - 1``) and
+        ``p1_only``; the last two are NaN at tick 0.
     """
-    loops = prefix_loops(batch["slice_loops"][game], batch["slice_mask"][game])
-    visible = visible_slices(
-        batch["slice_loops"][game], batch["slice_mask"][game], loops
-    )
-    per_pass = max(1, min(chunk, slice_budget // visible[0].numel()))
-    parts = []
-    for start in range(0, len(loops), per_pass):
-        copies = prefix_batch(batch, game, visible[start : start + per_pass])
-        with autocast:
-            mu, _ = vae.encode(copies)
-        parts.append(mu.float())
-    mu = torch.cat(parts)  # [n, 2, d]
-
-    n = len(loops)
-    pairs = [mu]
-    if n > 1:
-        pairs.append(torch.stack([mu[1:, 0], mu[:-1, 1]], dim=1))
-        pairs.append(torch.stack([mu[:-1, 0], mu[1:, 1]], dim=1))
-    logits = vae.cls(torch.cat(pairs))[:, 0].float()
-    missing = logits.new_full((1,), float("nan"))
-    return loops, {
-        "both": logits[:n],
-        "p0_only": torch.cat([missing, logits[n : 2 * n - 1]]),
-        "p1_only": torch.cat([missing, logits[2 * n - 1 :]]),
-    }
+    with autocast:
+        mu, _ = vae.encode(batch)
+    mu = mu.float()  # [B, 2, S, L]
+    both = vae.tick_logits(mu)
+    earlier = torch.cat([mu[:, :, :1], mu[:, :, :-1]], dim=2)  # tick t - 1
+    p0_only = vae.tick_logits(torch.stack([mu[:, 0], earlier[:, 1]], dim=1))
+    p1_only = vae.tick_logits(torch.stack([earlier[:, 0], mu[:, 1]], dim=1))
+    p0_only[:, 0] = float("nan")
+    p1_only[:, 0] = float("nan")
+    return {"both": both, "p0_only": p0_only, "p1_only": p1_only}
 
 
 def step_activity(
@@ -226,6 +116,9 @@ def step_activity(
         mask = batch["slice_mask"][game, player].numpy()
         positions = np.flatnonzero(mask)
         slice_loops = batch["slice_loops"][game, player].numpy()[positions]
+        # Only the ticks both players have are steps.
+        on_grid = np.isin(slice_loops, loops)
+        positions, slice_loops = positions[on_grid], slice_loops[on_grid]
         steps = np.searchsorted(loops, slice_loops)
 
         rows = batch["slice_stat_index"][game, player].numpy()[positions]
@@ -260,17 +153,16 @@ def win_curves(
     replay_ids: list[str],
     device: torch.device,
     games: list[int] | None = None,
-    batch_games: int = 8,
-    chunk: int = 64,
+    batch_games: int = 16,
     bf16: bool = True,
-    slice_budget: int = 8192,
 ) -> pd.DataFrame:
     """
     Per-step win-probability curves of every game of a split.
 
     The whole game is used (no tail drop), so the curves reach the last
     tick; ``full_horizon_s`` marks where the checkpoint's "full" condition
-    stops, and later steps are the dropped tail.
+    stops, and later steps are the dropped tail. Steps are the ticks both
+    players have.
 
     Parameters
     ----------
@@ -285,14 +177,9 @@ def win_curves(
     games : list[int] | None
         Replay indices to run; None runs every game, by default None.
     batch_games : int
-        Games collated together, by default 8.
-    chunk : int
-        Most prefixes per forward pass, by default 64.
+        Games per forward pass, by default 16.
     bf16 : bool
         Run under bf16 autocast on CUDA, by default True.
-    slice_budget : int
-        Most padded slices per forward pass (see :func:`game_logits`), by
-        default 8192.
 
     Returns
     -------
@@ -332,29 +219,32 @@ def win_curves(
     position = 0
     for cpu_batch in loader:
         batch = {key: value.to(device) for key, value in cpu_batch.items()}
+        logits = {
+            name: values.cpu().numpy()
+            for name, values in batch_logits(vae, batch, autocast).items()
+        }
+        shared = pair_mask(cpu_batch).numpy()
         for game in range(cpu_batch["label"].shape[0]):
             replay = int(dataset.replay_indices[chosen[position]])
             position += 1
-            loops, logits = game_logits(vae, batch, game, chunk, autocast, slice_budget)
-            loops_np = loops.cpu().numpy()
+            ticks = np.flatnonzero(shared[game])
+            loops = cpu_batch["slice_loops"][game, 0].numpy()[ticks]
             frame = pd.DataFrame(
                 {
-                    "step": np.arange(len(loops_np)),
-                    "loop": loops_np,
-                    "t_s": loops_np / GAME_LOOPS_PER_SECOND,
+                    "step": np.arange(len(ticks)),
+                    "loop": loops,
+                    "t_s": loops / GAME_LOOPS_PER_SECOND,
                     **{
-                        f"logit_{name}": values.cpu().numpy()
+                        f"logit_{name}": values[game, ticks]
                         for name, values in logits.items()
                     },
-                    **step_activity(
-                        cpu_batch, game, loops_np, lost_channels, died_type
-                    ),
+                    **step_activity(cpu_batch, game, loops, lost_channels, died_type),
                 }
             )
             frame.insert(0, "replay_id", replay_ids[replay])
             frame.insert(1, "game", replay)
             frame.insert(2, "label", int(split.labels[replay]))
-            frame["horizon_s"] = float(loops_np[-1]) / GAME_LOOPS_PER_SECOND
+            frame["horizon_s"] = float(loops[-1]) / GAME_LOOPS_PER_SECOND
             frame["full_horizon_s"] = (
                 float(full.horizon_loops[replay]) / GAME_LOOPS_PER_SECOND
             )

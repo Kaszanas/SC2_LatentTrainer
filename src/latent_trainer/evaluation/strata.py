@@ -1,24 +1,25 @@
 """
-Breakdowns of the test predictions, computed from the long per-game table.
+Breakdowns of the test predictions, computed from the long per-tick table.
 
-The long table has one row per (seed, condition, game) with ``label`` and
-``logit`` from :mod:`predict` and the game context from :mod:`context`.
-Point metrics are computed per seed and then summarised across seeds (mean
-and standard deviation); intervals come from the series-clustered bootstrap
-on one model (the served seed).
+The long table has one row per (seed, game, tick) with ``label``, ``logit``,
+``t_s`` and ``is_last`` from :mod:`predict` and the game context from
+:mod:`context`. Point metrics are computed per seed and then summarised
+across seeds (mean and standard deviation); intervals come from the
+series-clustered bootstrap on one model (the served seed), so a game's ticks
+are always resampled together.
 """
 
 from __future__ import annotations
 
-import numpy as np
 import pandas as pd
 
 from latent_trainer.evaluation.metrics import METRICS, summarise
 
-FULL = "full"
-# Minutes from a cutoff to the end of the game.
+# Minutes from a tick to the end of the game.
 TO_END_EDGES_MIN: tuple[float, ...] = (0, 2, 5, 10, float("inf"))
 TO_END_LABELS: tuple[str, ...] = ("<2", "2-5", "5-10", ">=10")
+# Ticks with fewer games are left out of the readability curve.
+MIN_GAMES_PER_TICK = 50
 
 
 def point_metrics(frame: pd.DataFrame) -> dict[str, float]:
@@ -141,72 +142,70 @@ def served_intervals(
 
 def readability(long: pd.DataFrame, cohort_min: float) -> pd.DataFrame:
     """
-    Metrics per cutoff minute, for all running games and for a fixed cohort.
+    Metrics at every tick, for all running games and for a fixed cohort.
 
-    "All" scores every game still running at minute ``t``, so the pool changes
-    with ``t`` (short, often one-sided games drop out). The cohort scores the
-    same games, those still running at ``cohort_min``, at every minute, which
-    separates the model's gain from information from the change of pool.
+    "All" scores every game still running at a tick, so the pool changes
+    over time (short, often one-sided games drop out). The cohort scores the
+    same games, those still running at ``cohort_min``, at every tick up to
+    then, which separates the model's gain from information from the change
+    of pool. Ticks with fewer than :data:`MIN_GAMES_PER_TICK` games are left
+    out.
 
     Parameters
     ----------
     long : pd.DataFrame
-        Long prediction table with ``crop_min`` (NaN for the whole game).
+        Long per-tick prediction table (``tick``, ``t_s``, ``horizon_s``).
     cohort_min : float
-        Cohort definition: games still running at this cutoff.
+        Cohort definition: games still running at this game minute.
 
     Returns
     -------
     pd.DataFrame
-        Per-seed rows: ``pool`` (``"all"`` or ``"cohort"``), ``minute``,
-        ``seed``, ``n`` and the metrics.
+        Per-seed rows: ``pool`` (``"all"`` or ``"cohort"``), ``tick``,
+        ``minute`` (game time of the tick), ``seed``, ``n`` and the metrics.
 
     Raises
     ------
     ValueError
-        If no condition has the cohort's cutoff.
+        If no game lasts until ``cohort_min``.
     """
-    timed = long[long["crop_min"].notna()].assign(minute=lambda df: df["crop_min"])
-    at_cohort = timed[np.isclose(timed["minute"], cohort_min)]
-    if at_cohort.empty:
-        raise ValueError(f"no condition at {cohort_min} min")
-    cohort_ids = set(at_cohort["replay_id"])
-    in_cohort = timed[
-        timed["replay_id"].isin(cohort_ids) & (timed["minute"] <= cohort_min)
-    ]
-    return pd.concat(
-        [
-            per_seed(timed, ["minute"]).assign(pool="all"),
-            per_seed(in_cohort, ["minute"]).assign(pool="cohort"),
-        ],
-        ignore_index=True,
-    )
+    cohort_s = cohort_min * 60.0
+    in_cohort = long[(long["horizon_s"] >= cohort_s) & (long["t_s"] <= cohort_s)]
+    if in_cohort.empty:
+        raise ValueError(f"no game lasts {cohort_min} min")
+    minutes = long.groupby("tick")["t_s"].first() / 60.0
+    frames = []
+    for pool, rows in (("all", long), ("cohort", in_cohort)):
+        table = per_seed(rows, ["tick"])
+        table = table[table["n"] >= MIN_GAMES_PER_TICK]
+        frames.append(table.assign(pool=pool, minute=table["tick"].map(minutes)))
+    return pd.concat(frames, ignore_index=True)
 
 
 def with_time_to_end(long: pd.DataFrame) -> pd.DataFrame:
     """
-    Keep the fixed-cutoff rows and add how long each game ran past its cutoff.
+    Add how long each game still ran after each tick.
 
     Parameters
     ----------
     long : pd.DataFrame
-        Long prediction table with ``crop_min`` and ``duration_s``.
+        Long per-tick prediction table with ``t_s`` and ``duration_s``.
 
     Returns
     -------
     pd.DataFrame
-        The fixed-cutoff rows with ``to_end_bucket``: minutes from the cutoff
-        to the end of the game, bucketed by :data:`TO_END_EDGES_MIN`.
+        The table with ``to_end_bucket``: minutes from the tick to the end of
+        the game, bucketed by :data:`TO_END_EDGES_MIN`.
     """
-    timed = long[long["crop_min"].notna()].copy()
-    to_end = timed["duration_s"] / 60.0 - timed["crop_min"]
-    timed["to_end_bucket"] = pd.cut(
+    out = long.copy()
+    to_end = (out["duration_s"] - out["t_s"]) / 60.0
+    out["to_end_bucket"] = pd.cut(
         to_end,
         bins=list(TO_END_EDGES_MIN),
         labels=list(TO_END_LABELS),
         right=False,
     )
-    return timed
+    return out
 
 
 def overlap_summary(context: pd.DataFrame) -> dict[str, float]:
