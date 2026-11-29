@@ -113,7 +113,7 @@ def run_comparison(
 
     n_evaluated = len(sample_indices)
     print(
-        f"  Evaluating {n_evaluated} samples × {len(method_specs)} methods "
+        f"  Evaluating {n_evaluated} samples x {len(method_specs)} methods "
         f"= {n_evaluated * len(method_specs)} runs"
     )
 
@@ -123,7 +123,7 @@ def run_comparison(
     if needs_flow:
         if flow_checkpoint is None:
             print(
-                "  WARNING: neural_flow spec present but no --flow_checkpoint provided — skipping."
+                "  WARNING: neural_flow spec present but no --flow_checkpoint provided - skipping."
             )
             method_specs = [s for s in method_specs if not s.requires_flow_checkpoint]
         else:
@@ -166,7 +166,7 @@ def run_comparison(
             print(
                 f"  [{run_idx + 1}/{n_evaluated}] sample={chosen} "
                 f"method={spec.name:<22} {status}  "
-                f"P(win): {result.p_win_start:.3f} → {result.p_win_end:.3f}"
+                f"P(win): {result.p_win_start:.3f} -> {result.p_win_end:.3f}"
                 + (
                     f"  crossover@{result.crossover_alpha:.2f}"
                     if result.success

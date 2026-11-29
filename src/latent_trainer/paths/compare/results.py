@@ -150,6 +150,9 @@ class PathRunResult:
         Mean ``||z - encode(decode(z))||`` along the path, by default NaN.
     recon_cycle_error_max : float
         Maximum ``||z - encode(decode(z))||`` along the path, by default NaN.
+    p_win_rescored_start, p_win_rescored_end : float
+        P(win) of ``encode(decode(z))`` at the path's start and end, by
+        default NaN.
     """
 
     # Identity
@@ -206,6 +209,10 @@ class PathRunResult:
     # Reconstruction cycle consistency: decode → encode → compare
     recon_cycle_error_mean: float = math.nan  # mean ‖z_path − encode(decode(z_path))‖
     recon_cycle_error_max: float = math.nan   # max  ‖z_path − encode(decode(z_path))‖
+
+    # P(win) of the re-encoded start and end: does the decoded advice itself win?
+    p_win_rescored_start: float = math.nan
+    p_win_rescored_end: float = math.nan
 
 
 @dataclass

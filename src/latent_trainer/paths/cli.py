@@ -376,7 +376,7 @@ def cmd_optimal_transport(
     show_default=True,
     help=(
         "Classifier-guidance strength added to each Euler step. "
-        "0 = pure flow (default). Try 0.05–0.5 to steer toward high-P(win) latents."
+        "0 = pure flow (default). Try 0.05-0.5 to steer toward high-P(win) latents."
     ),
 )
 @click.option(
@@ -508,9 +508,9 @@ def _print_diagnostics(path_context, score_fn) -> None:
         win_scores = score_fn(win_latents).cpu().numpy()
 
     pct_above_50 = (win_scores > 0.5).mean() * 100
-    print("\n" + "═" * 60)
+    print("\n" + "=" * 60)
     print("  DIAGNOSTICS")
-    print("═" * 60)
+    print("=" * 60)
     print(f"  Winning latents vs. this opponent (N={len(win_scores)}):")
     print(f"    max  P(win) = {win_scores.max():.3f}")
     print(f"    mean P(win) = {win_scores.mean():.3f}")
@@ -518,10 +518,10 @@ def _print_diagnostics(path_context, score_fn) -> None:
     print(f"    min  P(win) = {win_scores.min():.3f}")
     print(f"    % > 0.50   = {pct_above_50:.1f}%")
     if win_scores.max() < 0.5:
-        print("  ⚠  No winning latent in the dataset scores > 50% against this")
-        print("     opponent — the ceiling is below the decision boundary.")
+        print("  WARNING: No winning latent in the dataset scores > 50% against this")
+        print("     opponent - the ceiling is below the decision boundary.")
         print("     The flow cannot cross 50% regardless of where it goes.")
-    print("═" * 60 + "\n")
+    print("=" * 60 + "\n")
 
 
 def _print_path_trace(path_z_np, score_fn, path_context) -> None:
@@ -547,7 +547,7 @@ def _print_path_trace(path_z_np, score_fn, path_context) -> None:
     indices = np.linspace(0, n - 1, min(10, n), dtype=int)
     print("  P(win) trace along path:")
     for i in indices:
-        bar = "█" * int(win_probs[i] * 20)
+        bar = "#" * int(win_probs[i] * 20)
         print(f"    step {i:>4d}/{n - 1}  P(win)={win_probs[i]:.3f}  {bar}")
 
     win_latents = compute_win_latents(
@@ -572,11 +572,13 @@ def _print_path_trace(path_z_np, score_fn, path_context) -> None:
 from latent_trainer.paths.compare.cli import (  # noqa: E402
     cmd_compare,
     cmd_compare_datasets,
+    cmd_compare_event,
     cmd_replot,
     cmd_tune,
 )
 
 cli.add_command(cmd_compare)
+cli.add_command(cmd_compare_event)
 cli.add_command(cmd_tune)
 cli.add_command(cmd_compare_datasets)
 cli.add_command(cmd_replot)
