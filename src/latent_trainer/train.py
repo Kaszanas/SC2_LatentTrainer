@@ -38,6 +38,7 @@ from latent_trainer.configs.search_space import (
 )
 from latent_trainer.hyperparameter_search.guided_vae import (
     run_guided_vae_best,
+    run_guided_vae_final,
     run_guided_vae_hyperparameter_search,
 )
 from latent_trainer.settings import DEFAULT_MLFLOW_URI, LOGGING_FORMAT, SEED
@@ -142,7 +143,10 @@ logger = logging.getLogger(__name__)
     "--final",
     is_flag=True,
     default=False,
-    help="event_guided_vae: train the confirmed config with several seeds.",
+    help=(
+        "Train with several seeds and pick the served model. event_guided_vae: "
+        "the confirmed config; guided_vae: the config of --source_run."
+    ),
 )
 @click.option(
     "--max_epochs",
@@ -178,7 +182,7 @@ logger = logging.getLogger(__name__)
     "--final_seeds",
     type=int,
     default=None,
-    help="event_guided_vae: seeds of the final stage.",
+    help="Seeds of the final stage (both pipelines).",
 )
 @click.option(
     "--resume",
@@ -207,7 +211,7 @@ logger = logging.getLogger(__name__)
     default=None,
     help=(
         "Truncate the loaded feature tensor to its first N columns before "
-        "training ('best' mode only). Per-feature normalization is "
+        "training (guided_vae best and final). Per-feature normalization is "
         "slice-invariant, so this is equivalent to caching only those "
         "columns. Useful for sweeping over a single wide cache (e.g. the "
         "'granular' transform's cumulative 5%-of-game bins) without "
@@ -293,7 +297,7 @@ def main(
     compile_model : bool
         Event pipeline: compile the model with ``torch.compile``.
     max_input_dim : int | None
-        Keep only the first N feature columns (best mode only).
+        Keep only the first N feature columns (guided_vae best and final).
 
     Raises
     ------
@@ -356,9 +360,12 @@ def main(
 
     match pipeline:
         case "guided_vae":
-            if confirm or final:
-                raise click.BadParameter("--confirm/--final are for event_guided_vae")
-            _train_guided_vae(config=config)
+            if confirm:
+                raise click.BadParameter("--confirm is for event_guided_vae")
+            if final:
+                run_guided_vae_final(config=config)
+            else:
+                _train_guided_vae(config=config)
         case "event_guided_vae":
             _train_event_guided_vae(config=config, confirm=confirm, final=final)
         case _:

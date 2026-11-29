@@ -6,6 +6,7 @@ Usage:
     uv run --extra cuda python -m latent_trainer.evaluation test --results output/hpo/event_v1/final_results.json
     uv run --extra cuda python -m latent_trainer.evaluation report --results output/hpo/event_v1/final_results.json
     uv run --extra cuda python -m latent_trainer.evaluation compare --results output/hpo/event_v1/final_results.json --baseline output/hpo/event_v1_bidir/final_results.json
+    uv run --extra cuda python -m latent_trainer.evaluation test-flat --results output/hpo/flat_v1/final_results.json
     uv run --extra cuda python -m latent_trainer.evaluation interpret --results output/hpo/event_v1/final_results.json --split test
     uv run --extra cuda python -m latent_trainer.evaluation interpret-report --results output/hpo/event_v1/final_results.json --split test
     uv run --extra cuda python -m latent_trainer.evaluation wpa --results output/hpo/event_v1/final_results.json
@@ -33,6 +34,7 @@ from latent_trainer.evaluation.crosscheck import (
     logged_validation,
     replicate_with_draws,
 )
+from latent_trainer.evaluation.flat import flat_test_table
 from latent_trainer.evaluation.interpret import (
     ROW_TABLES,
     InterpretSettings,
@@ -41,6 +43,7 @@ from latent_trainer.evaluation.interpret import (
     top_units,
 )
 from latent_trainer.evaluation.interpret_report import build_interpret_report
+from latent_trainer.evaluation.metrics import accuracy, auc
 from latent_trainer.evaluation.predict import (
     load_event_model,
     predict_ticks,
@@ -54,9 +57,10 @@ from latent_trainer.evaluation.report import (
 from latent_trainer.evaluation.strata import per_seed
 from latent_trainer.evaluation.wpa import win_curves
 from latent_trainer.evaluation.wpa_report import build_wpa_report
-from latent_trainer.features.data_utils import load_event_cache
+from latent_trainer.features.data_utils import load_and_normalize, load_event_cache
 from latent_trainer.features.splits import SplitManifest
 from latent_trainer.features.type import EventDataBundle, EventSequenceDataset
+from latent_trainer.hyperparameter_search.guided_vae import truncate_columns
 from latent_trainer.models.event_guided_vae import suEventGuidedVAE
 from latent_trainer.settings import (
     DATA_DIR,
@@ -561,6 +565,97 @@ def compare_models(
     click.echo(shown.round(4).to_string(index=False))
     click.echo(summary.round(3).to_string(index=False))
     click.echo(f"Comparison written to {out_dir}")
+
+
+@cli.command("test-flat")
+@click.option(
+    "--results",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    required=True,
+    help="final_results.json of a flat guided-VAE final stage.",
+)
+@click.option(
+    "--splits",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=DATA_DIR / "splits.json",
+    show_default=True,
+)
+@click.option("--force", is_flag=True, help="Overwrite an existing test evaluation.")
+def test_flat(results: Path, splits: Path, force: bool) -> None:
+    """
+    Predict the test split once with every seed of a flat final stage.
+
+    Writes ``output/eval/<experiment>/test/predictions.parquet`` in the
+    per-crop layout (``condition`` = ``"full"``) that ``compare`` reads.
+
+    Parameters
+    ----------
+    results : Path
+        ``final_results.json`` of the flat final stage.
+    splits : Path
+        Split manifest.
+    force : bool
+        Overwrite an existing evaluation.
+    """
+    info = json.loads(results.read_text())
+    if info.get("pipeline") != "guided_vae":
+        raise click.ClickException(f"{results} is not a flat guided-VAE final stage")
+    out_dir = _test_dir(results)
+    if (out_dir / "predictions.parquet").exists() and not force:
+        raise click.ClickException(
+            f"{out_dir} already holds a test evaluation; the test split is "
+            "evaluated once (use --force to overwrite)"
+        )
+    cache = DATA_DIR / info["dataset_filename"]
+    if file_sha256(cache) != info["cache_sha256"]:
+        raise click.ClickException(f"{cache} differs from the cache used in training")
+    manifest = SplitManifest.load(splits)
+    if info["splits_sha256"] != manifest.sha256():
+        raise click.ClickException(f"{splits} is not the manifest used in training")
+    cached = torch.load(str(cache), weights_only=True)
+    if list(cached["test_ids"]) != manifest.ids("test"):
+        raise click.ClickException(f"{cache} test rows differ from {splits}")
+    series_of = {
+        ref.replay_id: ref.series or ref.replay_id for ref in manifest.refs("test")
+    }
+
+    data = truncate_columns(load_and_normalize(cache), info["max_input_dim"])
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    long = flat_test_table(
+        info["runs"],
+        data.test_X,
+        data.test_y,
+        list(cached["test_ids"]),
+        [series_of[replay_id] for replay_id in cached["test_ids"]],
+        device,
+    )
+    out_dir.mkdir(parents=True, exist_ok=True)
+    long.to_parquet(out_dir / "predictions.parquet")
+    run_info = {
+        "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "results": str(results),
+        "served_seed": info["served"]["seed"],
+        "n_games": len(cached["test_ids"]),
+        "cache_sha256": info["cache_sha256"],
+        "splits_sha256": info["splits_sha256"],
+    }
+    (out_dir / "run_info.json").write_text(json.dumps(run_info, indent=2))
+
+    rows = []
+    for seed, group in long.groupby("seed"):
+        labels, logits = group["label"].to_numpy(), group["logit"].to_numpy()
+        rows.append(
+            {
+                "seed": seed,
+                "served": seed == info["served"]["seed"],
+                "accuracy": 100 * accuracy(labels, logits),
+                "auc": auc(labels, logits),
+            }
+        )
+    table = pd.DataFrame(rows)
+    table.to_csv(out_dir / "per_seed.csv", index=False)
+    click.echo(table.round(4).to_string(index=False))
+    click.echo(f"Flat test predictions written to {out_dir}")
 
 
 # Conditions explained by the interpret command: whole game and 10 minutes.

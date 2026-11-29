@@ -171,6 +171,9 @@ def main() -> int:
                         "gc",
                         "--backend-store-uri",
                         DEFAULT_MLFLOW_URI,
+                        # Needed with --experiment-ids by recent MLflow.
+                        "--tracking-uri",
+                        DEFAULT_MLFLOW_URI,
                         "--experiment-ids",
                         experiment.experiment_id,
                     ],

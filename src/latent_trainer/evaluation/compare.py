@@ -105,6 +105,35 @@ def at_times(predictions: pd.DataFrame, times_s: Sequence[float]) -> pd.DataFram
     return out
 
 
+def shared_times(a: pd.DataFrame, b: pd.DataFrame) -> list[str]:
+    """
+    Return the times both tables hold, in the order of ``a``.
+
+    A model scored only on whole games (e.g. the flat model) is compared at
+    ``"end"`` alone.
+
+    Parameters
+    ----------
+    a, b : pd.DataFrame
+        Outputs of :func:`at_times`.
+
+    Returns
+    -------
+    list[str]
+        Shared time labels.
+
+    Raises
+    ------
+    ValueError
+        If the tables share no time.
+    """
+    in_b = set(b["time"])
+    times = [time for time in a["time"].unique() if time in in_b]
+    if not times:
+        raise ValueError("the two tables share no game time")
+    return times
+
+
 def paired(
     a: pd.DataFrame, b: pd.DataFrame, seed_a: int, seed_b: int, time: str
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -159,7 +188,7 @@ def paired_comparison(
     boot_seed: int = 0,
 ) -> pd.DataFrame:
     """
-    Compare two models (A minus B) at every time of ``a``.
+    Compare two models (A minus B) at every time both tables hold.
 
     Parameters
     ----------
@@ -180,7 +209,7 @@ def paired_comparison(
         ``only_a``/``only_b``/``p`` and Holm-adjusted p-values over the times.
     """
     rows = []
-    for time in a["time"].unique():
+    for time in shared_times(a, b):
         labels, logit_a, logit_b, series = paired(a, b, seed_a, seed_b, time)
 
         def acc_diff(idx: np.ndarray) -> float:
@@ -228,7 +257,7 @@ def paired_comparison(
 
 def seed_pairs(a: pd.DataFrame, b: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     """
-    Score every (seed of A, seed of B) pair at every time.
+    Score every (seed of A, seed of B) pair at every shared time.
 
     Parameters
     ----------
@@ -243,7 +272,7 @@ def seed_pairs(a: pd.DataFrame, b: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataF
         accurate and has at least the AUC of B.
     """
     rows = []
-    for time in a["time"].unique():
+    for time in shared_times(a, b):
         for seed_a in sorted(a["seed"].unique()):
             for seed_b in sorted(b["seed"].unique()):
                 labels, logit_a, logit_b, _ = paired(a, b, seed_a, seed_b, time)

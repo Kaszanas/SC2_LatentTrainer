@@ -44,9 +44,9 @@ def train_guided_pipeline(
     parent_run_id: str | None = None,
     trial_tag: str | None = None,
     sweep_mode: bool = False,
-) -> dict[str, float] | None:
+) -> dict[str, Any]:
     """
-    Run one Guided-VAE trial and return all validation metrics (sweep) or None.
+    Run one Guided-VAE trial; return its validation metrics or its checkpoint.
 
     Used by both the Ray Tune HPO trainable (``sweep_mode=True``) and the
     final best-params retraining run (``sweep_mode=False``).
@@ -76,6 +76,13 @@ def train_guided_pipeline(
         artifact upload, progress bar suppressed.
         ``False``: full training — ModelCheckpoint, TensorBoardLogger,
         and artifact logging enabled.
+
+    Returns
+    -------
+    dict[str, Any]
+        Sweep mode: the last ``val_*`` metrics. Full training: ``checkpoint``
+        (best ``val_vae_loss`` checkpoint), ``best_val_vae_loss``, ``run_id``
+        and ``epochs``.
     """
     run_name = f"guided_vae_{trial_tag}" if trial_tag else "guided_vae_best"
     batch_size: int = params["batch_size"]
@@ -194,7 +201,14 @@ def train_guided_pipeline(
         model_path=best_model_path,
     )
 
-    return None
+    # The monitored best, not best.ckpt (the state after early stopping).
+    score = checkpoint_callback.best_model_score
+    return {
+        "checkpoint": str(checkpoint_callback.best_model_path),
+        "best_val_vae_loss": float(score) if score is not None else float("inf"),
+        "run_id": mlf_logger.run_id,
+        "epochs": float(trainer.current_epoch),
+    }
 
 
 @click.command(help="Retrain the Guided VAE with fixed best-known hyperparameters.")
