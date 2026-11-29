@@ -5,6 +5,7 @@ Usage:
     uv run --extra cuda python -m latent_trainer.evaluation crosscheck --results output/hpo/event_v1/final_results.json
     uv run --extra cuda python -m latent_trainer.evaluation test --results output/hpo/event_v1/final_results.json
     uv run --extra cuda python -m latent_trainer.evaluation report --results output/hpo/event_v1/final_results.json
+    uv run --extra cuda python -m latent_trainer.evaluation compare --results output/hpo/event_v1/final_results.json --baseline output/hpo/event_v1_bidir/final_results.json
     uv run --extra cuda python -m latent_trainer.evaluation interpret --results output/hpo/event_v1/final_results.json --split test
     uv run --extra cuda python -m latent_trainer.evaluation interpret-report --results output/hpo/event_v1/final_results.json --split test
     uv run --extra cuda python -m latent_trainer.evaluation wpa --results output/hpo/event_v1/final_results.json
@@ -25,6 +26,7 @@ import torch
 from mlflow import MlflowClient
 
 from latent_trainer.evaluation.attribution import minute_baseline
+from latent_trainer.evaluation.compare import at_times, paired_comparison, seed_pairs
 from latent_trainer.evaluation.context import game_context
 from latent_trainer.evaluation.crosscheck import (
     compare,
@@ -456,6 +458,109 @@ def report(results: Path, cohort_min: float, n_boot: int) -> None:
         n_boot,
     )
     click.echo(f"Report rebuilt in {out_dir}")
+
+
+@cli.command("compare")
+@click.option(
+    "--results",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    required=True,
+    help="final_results.json of the model under test (A).",
+)
+@click.option(
+    "--baseline",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    required=True,
+    help="final_results.json of the model compared against (B).",
+)
+@click.option(
+    "--times_min",
+    type=float,
+    multiple=True,
+    default=(5.0, 10.0, 15.0),
+    show_default=True,
+    help="Game minutes to compare at; the whole game is always added.",
+)
+@click.option("--n_boot", type=int, default=2000, show_default=True)
+def compare_models(
+    results: Path, baseline: Path, times_min: tuple[float, ...], n_boot: int
+) -> None:
+    """
+    Compare two experiments on their saved test predictions (no model).
+
+    The served models are compared per game time (DeLong, McNemar, Holm over
+    the times, series-clustered intervals); every seed pair is also scored.
+
+    Parameters
+    ----------
+    results : Path
+        ``final_results.json`` of model A.
+    baseline : Path
+        ``final_results.json`` of model B.
+    times_min : tuple[float, ...]
+        Game minutes to compare at.
+    n_boot : int
+        Bootstrap replicates.
+    """
+    times_s = [m * 60.0 for m in times_min]
+    tables, served = {}, {}
+    for name, path in (("a", results), ("b", baseline)):
+        predictions_path = _test_dir(path) / "predictions.parquet"
+        if not predictions_path.exists():
+            raise click.ClickException(f"{predictions_path} missing; run test first")
+        tables[name] = at_times(pd.read_parquet(predictions_path), times_s)
+        served[name] = json.loads(path.read_text())["served"]["seed"]
+    try:
+        table = paired_comparison(
+            tables["a"], tables["b"], served["a"], served["b"], n_boot
+        )
+        pairs, summary = seed_pairs(tables["a"], tables["b"])
+    except ValueError as error:
+        raise click.ClickException(str(error)) from error
+
+    out_dir = (
+        OUTPUT_DIR / "eval" / results.parent.name / f"compare_{baseline.parent.name}"
+    )
+    out_dir.mkdir(parents=True, exist_ok=True)
+    table.to_csv(out_dir / "paired.csv", index=False)
+    pairs.to_csv(out_dir / "seed_pairs.csv", index=False)
+    summary.to_csv(out_dir / "seed_pairs_summary.csv", index=False)
+    run_info = {
+        "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "a": str(results),
+        "b": str(baseline),
+        "served_a": served["a"],
+        "served_b": served["b"],
+        "times_min": list(times_min),
+        "n_boot": n_boot,
+        "predictions_sha256_a": file_sha256(_test_dir(results) / "predictions.parquet"),
+        "predictions_sha256_b": file_sha256(
+            _test_dir(baseline) / "predictions.parquet"
+        ),
+    }
+    (out_dir / "run_info.json").write_text(json.dumps(run_info, indent=2))
+
+    shown = table.assign(
+        acc_a=100 * table["acc_a"],
+        acc_b=100 * table["acc_b"],
+        acc_diff=100 * table["acc_diff"],
+    )[
+        [
+            "time",
+            "n",
+            "acc_a",
+            "acc_b",
+            "acc_diff",
+            "auc_a",
+            "auc_b",
+            "auc_diff",
+            "delong_p_holm",
+            "mcnemar_p_holm",
+        ]
+    ]
+    click.echo(shown.round(4).to_string(index=False))
+    click.echo(summary.round(3).to_string(index=False))
+    click.echo(f"Comparison written to {out_dir}")
 
 
 # Conditions explained by the interpret command: whole game and 10 minutes.
