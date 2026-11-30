@@ -13,6 +13,7 @@ metrics, tables) is the paper's code, through :class:`EventRunContext`.
 from __future__ import annotations
 
 import functools
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
@@ -23,6 +24,7 @@ from sklearn.neighbors import KernelDensity
 
 from latent_trainer.evaluation.predict import _loader, load_event_model
 from latent_trainer.features.data_utils import collate_event_sequences, load_event_cache
+from latent_trainer.features.event_transform import RACE_IDS
 from latent_trainer.features.type import EventSequenceDataset, EventSplit
 from latent_trainer.models.event_guided_vae import at_ticks, last_pair_tick
 from latent_trainer.paths.adapter import (
@@ -38,6 +40,7 @@ from latent_trainer.paths.compare.results import (
     PathRunResult,
 )
 from latent_trainer.paths.compare.runners import run_method
+from latent_trainer.paths.latents import TickLatents, at_cutoff
 
 # Winners needed in a matchup before its losers are analysed (the linear
 # strategies average the 50 winners whose beaten opponent is closest).
@@ -274,6 +277,318 @@ def matchup_banks(
 
 
 @dataclass
+class ReferenceStates:
+    """
+    Training games' states at an anchor: what the banks and scales are built from.
+
+    Parameters
+    ----------
+    mu : torch.Tensor
+        Both players' latents at the anchor tick, ``[N, 2, D]``.
+    labels : np.ndarray
+        ``[N]``; 1 = player 1 won.
+    race : np.ndarray
+        Race id per player, ``[N, 2]``.
+    replay_indices : np.ndarray
+        Replay index of each game in the training split, ``[N]``.
+    """
+
+    mu: torch.Tensor
+    labels: np.ndarray
+    race: np.ndarray
+    replay_indices: np.ndarray
+
+    @classmethod
+    def from_anchor(cls, latents: AnchorLatents) -> ReferenceStates:
+        """
+        Take the states of games encoded at the anchor.
+
+        Parameters
+        ----------
+        latents : AnchorLatents
+            Output of :func:`encode_at_anchor`.
+
+        Returns
+        -------
+        ReferenceStates
+            The same states.
+        """
+        return cls(
+            mu=latents.mu,
+            labels=latents.labels,
+            race=latents.race,
+            replay_indices=latents.dataset.replay_indices.numpy(),
+        )
+
+    @classmethod
+    def from_export(
+        cls, latents: TickLatents, anchor_s: float, device: torch.device
+    ) -> ReferenceStates:
+        """
+        Take the states at the anchor from the exported per-tick latents.
+
+        :func:`~latent_trainer.paths.latents.at_cutoff` picks the games and
+        ticks :func:`encode_at_anchor` would (the model is causal), so no
+        training game is encoded again; values are the export's (float16).
+
+        Parameters
+        ----------
+        latents : TickLatents
+            Exported training latents.
+        anchor_s : float
+            Anchor in game seconds.
+        device : torch.device
+            Device of the latents.
+
+        Returns
+        -------
+        ReferenceStates
+            States of the games running at the anchor, in replay order.
+        """
+        rows = at_cutoff(latents.meta, anchor_s)
+        meta = latents.meta.iloc[rows]
+        race = np.stack(
+            [meta[f"race_{p}"].map(RACE_IDS).to_numpy() for p in (0, 1)], axis=1
+        )
+        return cls(
+            mu=torch.as_tensor(latents.mu[rows], device=device),
+            labels=meta["label"].to_numpy(),
+            race=race.astype(np.int64),
+            replay_indices=meta["game"].to_numpy(),
+        )
+
+
+@dataclass
+class AnchorSetup:
+    """
+    Everything the path methods need at one anchor time, shared by its games.
+
+    Parameters
+    ----------
+    anchor_s : float
+        Anchor in game seconds.
+    banks : dict[tuple[int, int], MatchupBank]
+        Reference winners per (winner race, beaten opponent race).
+    grid_loops : torch.Tensor
+        Decoded game loops, ``[T]``.
+    channels : list[str]
+        Decoded channel names.
+    names : list[str]
+        Names of the ``T * C`` decoded features.
+    scale : np.ndarray
+        Raw-unit std of each decoded feature over the reference players.
+    rank : np.ndarray
+        Scale feedback is ranked in.
+    unranked : dict[str, str]
+        Channels never ranked as feedback here, with the reason.
+    min_bank : int
+        Reference winners a matchup needs, by default ``MIN_BANK``.
+    """
+
+    anchor_s: float
+    banks: dict[tuple[int, int], MatchupBank]
+    grid_loops: torch.Tensor
+    channels: list[str]
+    names: list[str]
+    scale: np.ndarray
+    rank: np.ndarray
+    unranked: dict[str, str]
+    min_bank: int = MIN_BANK
+
+    def bank_for(
+        self, analysed: AnchorLatents, row: int, player: int
+    ) -> MatchupBank | None:
+        """
+        Return the reference bank of a player's matchup, if it is large enough.
+
+        Parameters
+        ----------
+        analysed : AnchorLatents
+            Analysed games at this anchor.
+        row : int
+            Game row.
+        player : int
+            Analysed player.
+
+        Returns
+        -------
+        MatchupBank | None
+            The bank of (player's race, opponent's race), or None when it has
+            fewer than ``min_bank`` winners.
+        """
+        key = (int(analysed.race[row, player]), int(analysed.race[row, 1 - player]))
+        bank = self.banks.get(key)
+        return bank if bank is not None and len(bank.win) >= self.min_bank else None
+
+
+def prepare_anchor(
+    vae,
+    train: EventSplit,
+    reference: ReferenceStates,
+    anchor_s: float,
+    device: torch.device,
+) -> AnchorSetup:
+    """
+    Build the banks, decode grid and feature scales of one anchor time.
+
+    Parameters
+    ----------
+    vae : suEventGuidedVAE
+        The model's VAE.
+    train : EventSplit
+        Training split (raw stats of the reference games).
+    reference : ReferenceStates
+        Training games' states at the anchor.
+    anchor_s : float
+        Anchor in game seconds.
+    device : torch.device
+        Device of the model.
+
+    Returns
+    -------
+    AnchorSetup
+        The shared setup.
+    """
+    banks = matchup_banks(reference, vae.supervised_dim)
+    loops = decode_grid(anchor_s)
+    channels = list(vae.transform.output_names)
+    values = values_at(
+        train,
+        reference.replay_indices,
+        loops,
+        vae.transform.keep_index.cpu().numpy(),
+    )
+    scale = feature_scale(values)
+    unranked = unranked_channels(values[:, -2], channels)  # -2: the anchor tick
+    rank = anchor_rank_scale(
+        scale, len(loops), np.array([name in unranked for name in channels])
+    )
+    return AnchorSetup(
+        anchor_s=anchor_s,
+        banks=banks,
+        grid_loops=torch.as_tensor(loops, device=device),
+        channels=channels,
+        names=grid_feature_names(loops, channels),
+        scale=scale,
+        rank=rank,
+        unranked=unranked,
+    )
+
+
+def event_collate(model) -> Callable[[list[dict]], dict]:
+    """
+    Return the model's collate function (with its event cap).
+
+    Parameters
+    ----------
+    model : LitEventGuidedVAE
+        Trained model.
+
+    Returns
+    -------
+    Callable[[list[dict]], dict]
+        ``collate_event_sequences`` bound to the model's cap.
+    """
+    return functools.partial(
+        collate_event_sequences,
+        max_events_per_slice=model.hparams["data_config"]["max_events_per_slice"],
+    )
+
+
+def analyse_player(
+    *,
+    vae,
+    setup: AnchorSetup,
+    analysed: AnchorLatents,
+    row: int,
+    player: int,
+    chosen: int,
+    method_specs: Sequence[MethodSpec],
+    n_steps: int,
+    top_k: int,
+    collate: Callable[[list[dict]], dict],
+    report_first_failure: bool = False,
+) -> tuple[list[PathRunResult], MatchupBank]:
+    """
+    Run every path method from one player's state at the anchor.
+
+    Parameters
+    ----------
+    vae : suEventGuidedVAE
+        The model's VAE.
+    setup : AnchorSetup
+        Shared setup of the anchor.
+    analysed : AnchorLatents
+        Analysed games at the anchor.
+    row : int
+        Game row in ``analysed``.
+    player : int
+        Analysed player (0 = player 1); the other is the opponent.
+    chosen : int
+        Sample id written to every result.
+    method_specs : Sequence[MethodSpec]
+        Methods to run.
+    n_steps : int
+        Waypoints per path.
+    top_k : int
+        Features per feedback table.
+    collate : Callable[[list[dict]], dict]
+        Output of :func:`event_collate`.
+    report_first_failure : bool
+        Print a method's error, by default False.
+
+    Returns
+    -------
+    tuple[list[PathRunResult], MatchupBank]
+        One result per method, and the reference bank used.
+
+    Raises
+    ------
+    ValueError
+        If the player's matchup bank is missing or too small.
+    """
+    bank = setup.bank_for(analysed, row, player)
+    if bank is None:
+        raise ValueError(f"no reference bank for row {row}, player {player}")
+    path_model = EventPathModel(
+        vae=vae,
+        opponent_z=analysed.mu[row, 1 - player],
+        player_idx=player,
+        race=int(analysed.race[row, player]),
+        grid_loops=setup.grid_loops,
+        names=setup.names,
+        scale=setup.scale,
+        rank=setup.rank,
+        game=analysed.dataset[row],
+        collate=collate,
+    )
+    ctx = EventRunContext(
+        chosen=chosen,
+        player_idx=player,
+        sample_z=analysed.mu[row, player],
+        opponent_z=analysed.mu[row, 1 - player],
+        model=path_model,
+    )
+    results = []
+    for spec in method_specs:
+        result = run_method(
+            spec=spec,
+            ctx=ctx,
+            n_steps=n_steps,
+            top_k=top_k,
+            flow_model=None,
+            win_latents=bank.win,
+            loss_latents=bank.loss,
+            all_latents=bank.win,
+            win_kde=bank.kde,
+        )
+        results.append(result)
+        if result.error is not None and report_first_failure:
+            print(f"  [first failure, {spec.name}]\n{result.error}")
+    return results, bank
+
+
+@dataclass
 class EventRunContext:
     """
     One analysed loser at the anchor, as ``paths.compare.runners`` needs it.
@@ -357,98 +672,58 @@ def run_event_comparison(
     print(f"Encoding games at {anchor_s:g} s...")
     reference = encode_at_anchor(model, bundle.train, anchor_s, device)
     analysed = encode_at_anchor(model, bundle.val, anchor_s, device)
-    banks = matchup_banks(reference, vae.supervised_dim)
+    setup = prepare_anchor(
+        vae, bundle.train, ReferenceStates.from_anchor(reference), anchor_s, device
+    )
+    unranked = setup.unranked
     print(
         f"  train: {len(reference.labels)} games, "
         f"val: {len(analysed.labels)} games at the anchor"
     )
-
-    loops = decode_grid(anchor_s)
-    channels = list(vae.transform.output_names)
-    names = grid_feature_names(loops, channels)
-    values = values_at(
-        bundle.train,
-        reference.dataset.replay_indices.numpy(),
-        loops,
-        vae.transform.keep_index.cpu().numpy(),
+    print(
+        f"  never ranked as feedback: {len(unranked)} of {len(setup.channels)} channels"
     )
-    scale = feature_scale(values)
-    unranked = unranked_channels(values[:, -2], channels)  # -2: the anchor tick
-    rank = anchor_rank_scale(
-        scale, len(loops), np.array([name in unranked for name in channels])
-    )
-    print(f"  never ranked as feedback: {len(unranked)} of {len(channels)} channels")
-    grid_loops = torch.as_tensor(loops, device=device)
 
     # Losers whose matchup has enough reference winners:
     loser = analysed.labels.astype(int)  # label 1: player 1 won, player 2 lost
     rows = np.arange(len(loser))
-    matchup = list(
-        zip(
-            analysed.race[rows, loser].tolist(), analysed.race[rows, 1 - loser].tolist()
-        )
-    )
     eligible = [
         row
         for row in rows
-        if matchup[row] in banks and len(banks[matchup[row]].win) >= MIN_BANK
+        if setup.bank_for(analysed, int(row), int(loser[row])) is not None
     ]
     if n_samples and n_samples < len(eligible):
         rng = np.random.default_rng(seed)
         eligible = sorted(rng.choice(eligible, size=n_samples, replace=False).tolist())
     print(f"  analysing {len(eligible)} losers x {len(method_specs)} methods")
 
-    collate = functools.partial(
-        collate_event_sequences,
-        max_events_per_slice=model.hparams["data_config"]["max_events_per_slice"],
-    )
+    collate = event_collate(model)
     results: list[PathRunResult] = []
     records = []
     for count, row in enumerate(eligible, start=1):
         row = int(row)
         player = int(loser[row])
-        path_model = EventPathModel(
+        found, bank = analyse_player(
             vae=vae,
-            opponent_z=analysed.mu[row, 1 - player],
-            player_idx=player,
-            race=int(analysed.race[row, player]),
-            grid_loops=grid_loops,
-            names=names,
-            scale=scale,
-            rank=rank,
-            game=analysed.dataset[row],
-            collate=collate,
-        )
-        ctx = EventRunContext(
+            setup=setup,
+            analysed=analysed,
+            row=row,
+            player=player,
             chosen=row,
-            player_idx=player,
-            sample_z=analysed.mu[row, player],
-            opponent_z=analysed.mu[row, 1 - player],
-            model=path_model,
+            method_specs=method_specs,
+            n_steps=n_steps,
+            top_k=top_k,
+            collate=collate,
+            report_first_failure=count == 1,
         )
-        bank = banks[matchup[row]]
-        for spec in method_specs:
-            result = run_method(
-                spec=spec,
-                ctx=ctx,
-                n_steps=n_steps,
-                top_k=top_k,
-                flow_model=None,
-                win_latents=bank.win,
-                loss_latents=bank.loss,
-                all_latents=bank.win,
-                win_kde=bank.kde,
-            )
-            results.append(result)
-            if result.error is not None and count == 1:
-                print(f"  [first failure, {spec.name}]\n{result.error}")
+        results.extend(found)
         records.append(
             {
                 "sample_idx": row,
                 "replay_index": int(analysed.dataset.replay_indices[row]),
                 "loser": player,
-                "loser_race": matchup[row][0],
-                "opponent_race": matchup[row][1],
+                "loser_race": int(analysed.race[row, player]),
+                "opponent_race": int(analysed.race[row, 1 - player]),
                 "bank_size": len(bank.win),
             }
         )

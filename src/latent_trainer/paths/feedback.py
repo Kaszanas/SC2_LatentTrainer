@@ -120,7 +120,11 @@ def compute_feedback(
 
     def _rank_table(delta: np.ndarray, label: str):
         size = np.abs(delta) if scale is None else np.abs(delta) / scale
+        # Only features that changed are ranked: ties at zero would fill the
+        # table in arbitrary order (a path that barely moves has no feedback).
+        size = np.where(np.isfinite(size), size, 0.0)
         ranked = np.argsort(size)[::-1]
+        ranked = ranked[size[ranked] > 0]
         rows = []
         for i in ranked[:top_k]:
             row = {

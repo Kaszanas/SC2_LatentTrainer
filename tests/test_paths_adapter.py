@@ -336,14 +336,10 @@ def test_feedback_ranks_by_training_sd_only_when_a_scale_is_given():
     by_sd = compute_feedback(
         path, feature_names=names, top_k=3, rank_scale=scale, **common
     )
-    assert [row["feature"] for row in by_sd["raw"]] == [
-        "workers",
-        "minerals",
-        "constant",
-    ]
+    # A feature that did not change (or is never ranked) takes no table slot:
+    assert [row["feature"] for row in by_sd["raw"]] == ["workers", "minerals"]
     assert by_sd["raw"][0]["delta_sd"] == pytest.approx(3.0)
     assert by_sd["raw"][0]["delta"] == pytest.approx(3.0)  # values stay in raw units
-    assert by_sd["raw"][2]["delta_sd"] == 0.0
 
 
 def test_a_feature_no_reference_game_varies_on_gets_infinite_scale(setup):

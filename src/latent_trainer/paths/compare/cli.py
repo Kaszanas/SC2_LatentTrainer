@@ -511,6 +511,196 @@ def cmd_compare_event(
     print(f"\nDone. Outputs in {output_dir}/")
 
 
+# compare-moments
+@click.command("compare-moments")
+@click.option(
+    "--results",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=OUTPUT_DIR / "hpo" / "event_v1" / "final_results.json",
+    show_default=True,
+    help="final_results.json of the event model; its served checkpoint is used.",
+)
+@click.option(
+    "--cache",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=DATA_DIR / "cached_dataset_events.pt",
+    show_default=True,
+)
+@click.option(
+    "--moments",
+    "moments_path",
+    type=click.Path(dir_okay=False, path_type=Path),
+    default=None,
+    help="Defaults to output/eval/<experiment>/moments_val/moments.parquet.",
+)
+@click.option("--n_samples", type=int, default=400, show_default=True)
+@click.option("--n_steps", type=int, default=20, show_default=True)
+@click.option("--top_k", type=int, default=10, show_default=True)
+@click.option("--seed", type=int, default=42, show_default=True)
+@click.option("--methods", type=str, default=EVENT_METHODS, show_default=True)
+@click.option(
+    "--config",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=None,
+    help="JSON from 'tune --output_config' overriding method hyperparameters.",
+)
+@click.option(
+    "--output_dir",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Defaults to output/eval/<experiment>/paths_val/moments/.",
+)
+def cmd_compare_moments(
+    results: Path,
+    cache: Path,
+    moments_path: Path | None,
+    n_samples: int,
+    n_steps: int,
+    top_k: int,
+    seed: int,
+    methods: str,
+    config: Path | None,
+    output_dir: Path | None,
+) -> None:
+    """
+    Run the paper's path comparison from the moments where games turned.
+
+    Validation only. Each early, stable moment caused by the player starts a
+    path from that player's state just before the drop (rounded down to the
+    30 s decode grid); reference winners come from the exported training
+    latents at the same tick.
+
+    Parameters
+    ----------
+    results : Path
+        ``final_results.json`` of the event model.
+    cache : Path
+        ``events`` cache.
+    moments_path : Path | None
+        Moments table of the ``moments`` command.
+    n_samples : int
+        Moments to analyse (seeded draw); 0 uses all.
+    n_steps : int
+        Waypoints per path.
+    top_k : int
+        Features per feedback table.
+    seed : int
+        Seed of the draw and of the methods.
+    methods : str
+        Comma-separated method names.
+    config : Path | None
+        Tuned method hyperparameters.
+    output_dir : Path | None
+        Output directory.
+
+    Raises
+    ------
+    click.ClickException
+        If the moments or the exported latents are missing.
+    """
+    from latent_trainer.evaluation.predict import load_event_model
+    from latent_trainer.features.data_utils import load_event_cache
+    from latent_trainer.paths.compare.results import ComparisonReport
+    from latent_trainer.paths.latents import TickLatents
+    from latent_trainer.paths.moment_paths import (
+        analyse_moments,
+        moment_breakdown,
+        select_moments,
+    )
+
+    pl.seed_everything(seed)
+    info = json.loads(results.read_text())
+    served = int(info["served"]["seed"])
+    checkpoint = Path(info["served"]["checkpoint"])
+    experiment_dir = OUTPUT_DIR / "eval" / results.parent.name
+    moments_path = moments_path or experiment_dir / "moments_val" / "moments.parquet"
+    latents_stem = experiment_dir / "latents" / f"train_s{served}"
+    for path in (moments_path, latents_stem.with_suffix(".json")):
+        if not path.exists():
+            raise click.ClickException(
+                f"{path} missing; run moments and export-latents first."
+            )
+    output_dir = output_dir or experiment_dir / "paths_val" / "moments"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    method_specs = _parse_methods(methods)
+    if config is not None:
+        method_specs = apply_config(method_specs, load_config(config))
+
+    moments = select_moments(pd.read_parquet(moments_path), served, n_samples, seed)
+    print(
+        f"Methods: {[s.name for s in method_specs]}; {len(moments)} moments in "
+        f"{moments['anchor_s'].nunique()} anchor buckets"
+    )
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = load_event_model(checkpoint, device)
+    bundle = load_event_cache(cache)
+    found, records, unranked = analyse_moments(
+        model=model,
+        train=bundle.train,
+        val=bundle.val,
+        train_latents=TickLatents.load(latents_stem),
+        moments=moments,
+        method_specs=method_specs,
+        n_steps=n_steps,
+        top_k=top_k,
+        device=device,
+    )
+    record_table = pd.DataFrame(records)
+    analysed = int(record_table["analysed"].sum())
+    report = ComparisonReport(
+        n_samples_requested=n_samples,
+        n_samples_evaluated=analysed,
+        methods=tuple(method_specs),
+        results=tuple(found),
+        seed=seed,
+        model_path=checkpoint,
+        dataset_path=cache,
+    )
+    save_report(report, output_dir)
+    runs = _run_table(report)
+    runs.to_csv(output_dir / "runs.csv", index=False)
+    record_table.to_csv(output_dir / "samples.csv", index=False)
+    breakdown = moment_breakdown(runs, record_table)
+    breakdown.to_csv(output_dir / "breakdown.csv", index=False)
+    (output_dir / "run_info.json").write_text(
+        json.dumps(
+            {
+                "results": str(results),
+                "checkpoint": str(checkpoint),
+                "served_seed": served,
+                "cache": str(cache),
+                "split": "val",
+                "moments": str(moments_path),
+                "train_latents": str(latents_stem),
+                "selection": "seed == served, early, stable, cause == own",
+                "n_samples": n_samples,
+                "n_selected": len(moments),
+                "n_analysed": analysed,
+                "n_steps": n_steps,
+                "top_k": top_k,
+                "seed": seed,
+                "methods": [s.name for s in method_specs],
+                "unranked_channels": {f"{k:g}": v for k, v in unranked.items()},
+            },
+            indent=2,
+        )
+    )
+
+    stats = summarise(report)
+    print("\nGenerating plots...")
+    render_all(report, stats, output_dir=output_dir)
+    write_summary_table(
+        stats, output_path=output_dir / "table_summary.tex", n_samples=analysed
+    )
+    jac_df = jaccard_between_methods(report, signal="raw")
+    write_jaccard_table(jac_df, output_path=output_dir / "table_jaccard.tex")
+    print(f"\nAnalysed {analysed} of {len(moments)} moments (others: no bank).")
+    _print_summary(stats)
+    with pd.option_context("display.width", 200):
+        print(breakdown[breakdown["group"] != "all"].round(3).to_string(index=False))
+    print(f"\nDone. Outputs in {output_dir}/")
+
+
 # compare-datasets
 @click.command("compare-datasets")
 @click.option(
@@ -635,7 +825,9 @@ def _print_summary(stats) -> None:
     if not stats:
         return
     threshold = stats[0].p_win_threshold
-    print(f"  SD-adjusted threshold: {threshold:.3f}  (0.5 + sd, sd = {threshold - 0.5:.3f})")
+    print(
+        f"  SD-adjusted threshold: {threshold:.3f}  (0.5 + sd, sd = {threshold - 0.5:.3f})"
+    )
     header = (
         f"  {'Method':<24} {'Uncond.':>8}  {'Cond.':>7}  {'SD-adj.':>8}  "
         f"{'Crossover alpha':>15}  {'P(win) start':>13}  {'P(win) end':>11}  {'dP(win)':>10}  {'AUC':>8}"
@@ -643,11 +835,23 @@ def _print_summary(stats) -> None:
     print(header)
     print("  " + "-" * 112)
     for s in stats:
-        ca = f"{s.crossover_alpha_mean:.3f}" if not math.isnan(s.crossover_alpha_mean) else "-"
-        pw_s = f"{s.p_win_start_mean:.3f}" if not math.isnan(s.p_win_start_mean) else "-"
+        ca = (
+            f"{s.crossover_alpha_mean:.3f}"
+            if not math.isnan(s.crossover_alpha_mean)
+            else "-"
+        )
+        pw_s = (
+            f"{s.p_win_start_mean:.3f}" if not math.isnan(s.p_win_start_mean) else "-"
+        )
         pw_e = f"{s.p_win_end_mean:.3f}" if not math.isnan(s.p_win_end_mean) else "-"
-        cond = f"{s.cond_success_rate:.1%}" if not math.isnan(s.cond_success_rate) else "-"
-        sd_adj = f"{s.sd_adj_success_rate:.1%}" if not math.isnan(s.sd_adj_success_rate) else "-"
+        cond = (
+            f"{s.cond_success_rate:.1%}" if not math.isnan(s.cond_success_rate) else "-"
+        )
+        sd_adj = (
+            f"{s.sd_adj_success_rate:.1%}"
+            if not math.isnan(s.sd_adj_success_rate)
+            else "-"
+        )
         print(
             f"  {s.display_name:<24} {s.success_rate:>7.1%}  {cond:>7}  {sd_adj:>8}  "
             f"{ca:>15}  {pw_s:>13}  {pw_e:>11}  {s.p_win_gain_mean:>+10.3f}  {s.auc_mean:>8.3f}"
