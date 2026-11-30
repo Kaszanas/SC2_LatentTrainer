@@ -533,6 +533,13 @@ def cmd_compare_event(
     default=None,
     help="Defaults to output/eval/<experiment>/moments_val/moments.parquet.",
 )
+@click.option(
+    "--anchor",
+    type=click.Choice(["end", "start"]),
+    default="end",
+    show_default=True,
+    help="end: the state just after the drop (how to recover); start: just before.",
+)
 @click.option("--n_samples", type=int, default=400, show_default=True)
 @click.option("--n_steps", type=int, default=20, show_default=True)
 @click.option("--top_k", type=int, default=10, show_default=True)
@@ -548,12 +555,13 @@ def cmd_compare_event(
     "--output_dir",
     type=click.Path(path_type=Path),
     default=None,
-    help="Defaults to output/eval/<experiment>/paths_val/moments/.",
+    help="Defaults to output/eval/<experiment>/paths_val/moments_<anchor>/.",
 )
 def cmd_compare_moments(
     results: Path,
     cache: Path,
     moments_path: Path | None,
+    anchor: str,
     n_samples: int,
     n_steps: int,
     top_k: int,
@@ -566,9 +574,10 @@ def cmd_compare_moments(
     Run the paper's path comparison from the moments where games turned.
 
     Validation only. Each early, stable moment caused by the player starts a
-    path from that player's state just before the drop (rounded down to the
-    30 s decode grid); reference winners come from the exported training
-    latents at the same tick.
+    path from that player's state just after the drop (its end rounded up to
+    the 30 s decode grid) or just before it (its start rounded down);
+    reference winners come from the exported training latents at the same
+    tick.
 
     Parameters
     ----------
@@ -578,6 +587,8 @@ def cmd_compare_moments(
         ``events`` cache.
     moments_path : Path | None
         Moments table of the ``moments`` command.
+    anchor : str
+        ``end`` (after the drop) or ``start`` (before it).
     n_samples : int
         Moments to analyse (seeded draw); 0 uses all.
     n_steps : int
@@ -620,13 +631,15 @@ def cmd_compare_moments(
             raise click.ClickException(
                 f"{path} missing; run moments and export-latents first."
             )
-    output_dir = output_dir or experiment_dir / "paths_val" / "moments"
+    output_dir = output_dir or experiment_dir / "paths_val" / f"moments_{anchor}"
     output_dir.mkdir(parents=True, exist_ok=True)
     method_specs = _parse_methods(methods)
     if config is not None:
         method_specs = apply_config(method_specs, load_config(config))
 
-    moments = select_moments(pd.read_parquet(moments_path), served, n_samples, seed)
+    moments = select_moments(
+        pd.read_parquet(moments_path), served, n_samples, seed, anchor=anchor
+    )
     print(
         f"Methods: {[s.name for s in method_specs]}; {len(moments)} moments in "
         f"{moments['anchor_s'].nunique()} anchor buckets"
@@ -673,6 +686,7 @@ def cmd_compare_moments(
                 "moments": str(moments_path),
                 "train_latents": str(latents_stem),
                 "selection": "seed == served, early, stable, cause == own",
+                "anchor": anchor,
                 "n_samples": n_samples,
                 "n_selected": len(moments),
                 "n_analysed": analysed,

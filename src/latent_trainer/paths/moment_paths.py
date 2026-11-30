@@ -3,9 +3,11 @@ The paper's path comparison started at the moments where games turned.
 
 :mod:`latent_trainer.evaluation.moments` finds, per validation game, the
 windows where a player lost ground. Here the paper's strategies start from
-that player's state just before the drop: the moment's start, rounded down to
-the decode grid (``GRID_STEP_S``), so it stays before the drop and moments in
-one grid bucket share one reference setup (banks, decode grid, scales; see
+that player's state at the moment: just after the drop, its low point (the
+end rounded up to the decode grid, ``GRID_STEP_S``: "how to recover"), or
+just before it (the start rounded down: what the state looked like before
+the mistake). Moments in one grid bucket share one reference setup (banks,
+decode grid, scales; see
 :func:`~latent_trainer.paths.event_data.prepare_anchor`). Reference winners
 come from the exported training latents at the same tick; the analysed game
 is encoded cropped at the anchor, as the fixed-anchor comparison does. The
@@ -55,26 +57,43 @@ MOMENT_COLUMNS: tuple[str, ...] = (
 ANCHOR_BANDS: tuple[float, ...] = (0.0, 5.0, 10.0, math.inf)
 
 
-def moment_anchor_s(start_s: np.ndarray | float) -> np.ndarray:
+def moment_anchor_s(seconds: np.ndarray | float, anchor: str = "start") -> np.ndarray:
     """
-    Round a moment's start down to the decode grid.
+    Snap a moment's start or end to the decode grid, on the right side of the drop.
 
     Parameters
     ----------
-    start_s : np.ndarray | float
-        Game second the moment's change starts from.
+    seconds : np.ndarray | float
+        The moment's ``start_s`` (anchor ``"start"``) or ``end_s`` (``"end"``).
+    anchor : str
+        ``"start"``: the state just before the drop (rounded down, never later
+        than the start); ``"end"``: the state just after it, the low point
+        (rounded up, never earlier than the end), by default "start".
 
     Returns
     -------
     np.ndarray
-        Anchor in game seconds, a multiple of ``GRID_STEP_S``, never later
-        than ``start_s``.
+        Anchor in game seconds, a multiple of ``GRID_STEP_S``.
+
+    Raises
+    ------
+    ValueError
+        If ``anchor`` is unknown.
     """
-    return np.floor(np.asarray(start_s, dtype=np.float64) / GRID_STEP_S) * GRID_STEP_S
+    steps = np.asarray(seconds, dtype=np.float64) / GRID_STEP_S
+    if anchor == "start":
+        return np.floor(steps) * GRID_STEP_S
+    if anchor == "end":
+        return np.ceil(steps) * GRID_STEP_S
+    raise ValueError(f"anchor must be 'start' or 'end', got {anchor!r}")
 
 
 def select_moments(
-    moments: pd.DataFrame, model_seed: int, n_samples: int, seed: int
+    moments: pd.DataFrame,
+    model_seed: int,
+    n_samples: int,
+    seed: int,
+    anchor: str = "start",
 ) -> pd.DataFrame:
     """
     Pick the moments feedback is given on: early, stable, caused by the player.
@@ -89,13 +108,17 @@ def select_moments(
         Moments to keep (seeded draw); 0 keeps all.
     seed : int
         Seed of the draw.
+    anchor : str
+        ``"start"`` (before the drop) or ``"end"`` (after it, the low point),
+        by default "start".
 
     Returns
     -------
     pd.DataFrame
         The kept moments in game and time order, with ``anchor_s`` and a
-        ``sample_idx`` (row number) added; moments anchored before the first
-        grid step are left out (nothing to decode before them).
+        ``sample_idx`` (row number) added. Moments anchored before the first
+        grid step (nothing to decode before them) or past the kept part of
+        the game (``full_horizon_s``) are left out.
     """
     kept = moments[
         (moments["seed"] == model_seed)
@@ -103,8 +126,11 @@ def select_moments(
         & moments["stable"]
         & (moments["cause"] == "own")
     ].copy()
-    kept["anchor_s"] = moment_anchor_s(kept["start_s"].to_numpy())
-    kept = kept[kept["anchor_s"] >= GRID_STEP_S]
+    seconds = kept["start_s" if anchor == "start" else "end_s"].to_numpy()
+    kept["anchor_s"] = moment_anchor_s(seconds, anchor)
+    kept = kept[
+        (kept["anchor_s"] >= GRID_STEP_S) & (kept["anchor_s"] <= kept["full_horizon_s"])
+    ]
     if n_samples and n_samples < len(kept):
         rng = np.random.default_rng(seed)
         kept = kept.iloc[np.sort(rng.choice(len(kept), n_samples, replace=False))]

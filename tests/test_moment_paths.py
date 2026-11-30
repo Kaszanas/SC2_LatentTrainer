@@ -53,6 +53,7 @@ def _moments(games, players, start_s, **overrides) -> pd.DataFrame:
             "early": True,
             "stable": True,
             "cause": "own",
+            "full_horizon_s": 1000.0,
         },
         index=range(n),
     )
@@ -61,13 +62,34 @@ def _moments(games, players, start_s, **overrides) -> pd.DataFrame:
     return frame
 
 
-def test_anchor_is_the_grid_step_at_or_before_the_moment():
-    """The anchor floors to the decode grid and never passes the start."""
-    starts = np.array([30.0, 59.9, 60.0, 61.0, 125.0])
-    anchors = moment_anchor_s(starts)
-    np.testing.assert_allclose(anchors, [30.0, 30.0, 60.0, 60.0, 120.0])
-    assert (anchors <= starts).all()
-    assert (np.mod(anchors, GRID_STEP_S) == 0).all()
+def test_anchor_is_the_grid_step_on_the_right_side_of_the_drop():
+    """Start anchors floor (before the drop), end anchors ceil (after it)."""
+    seconds = np.array([30.0, 59.9, 60.0, 61.0, 125.0])
+    before = moment_anchor_s(seconds, "start")
+    np.testing.assert_allclose(before, [30.0, 30.0, 60.0, 60.0, 120.0])
+    assert (before <= seconds).all()
+    after = moment_anchor_s(seconds, "end")
+    np.testing.assert_allclose(after, [30.0, 60.0, 60.0, 90.0, 150.0])
+    assert (after >= seconds).all()
+    for anchors in (before, after):
+        assert (np.mod(anchors, GRID_STEP_S) == 0).all()
+    with pytest.raises(ValueError):
+        moment_anchor_s(seconds, "middle")
+
+
+def test_end_anchors_are_after_the_window_and_inside_the_kept_game():
+    """An end anchor never falls inside the window or past the kept game."""
+    moments = pd.concat(
+        [
+            _moments([0], [0], [61.0]),  # window 61-81 s: end anchor 90 s
+            _moments([1], [1], [975.0]),  # ends at 995 s: anchor 1020 s > 1000 s
+        ],
+        ignore_index=True,
+    )
+    kept = select_moments(moments, 45, n_samples=0, seed=0, anchor="end")
+    assert kept["game"].tolist() == [0]
+    assert kept["anchor_s"].tolist() == [90.0]
+    assert (kept["anchor_s"] >= kept["end_s"]).all()
 
 
 def test_selection_keeps_early_stable_own_moments_of_the_served_seed():
