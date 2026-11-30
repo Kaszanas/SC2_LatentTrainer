@@ -644,14 +644,12 @@ def test_flat(results: Path, splits: Path, force: bool) -> None:
     rows = []
     for seed, group in long.groupby("seed"):
         labels, logits = group["label"].to_numpy(), group["logit"].to_numpy()
-        rows.append(
-            {
-                "seed": seed,
-                "served": seed == info["served"]["seed"],
-                "accuracy": 100 * accuracy(labels, logits),
-                "auc": auc(labels, logits),
-            }
-        )
+        rows.append({
+            "seed": seed,
+            "served": seed == info["served"]["seed"],
+            "accuracy": 100 * accuracy(labels, logits),
+            "auc": auc(labels, logits),
+        })
     table = pd.DataFrame(rows)
     table.to_csv(out_dir / "per_seed.csv", index=False)
     click.echo(table.round(4).to_string(index=False))
@@ -1101,6 +1099,129 @@ def wpa_report(results: Path, split: str) -> None:
         pd.read_parquet(out_dir / "curves.parquet"), served, out_dir, min_t_s
     )
     click.echo(f"Curve report rebuilt in {out_dir}")
+
+
+@cli.command()
+@click.option(
+    "--results",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    required=True,
+    help="final_results.json of the experiment.",
+)
+@click.option(
+    "--splits",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=DATA_DIR / "splits.json",
+    show_default=True,
+)
+@click.option("--seed", type=int, default=None, help="Model seed; default served.")
+@click.option("--n_folds", type=int, default=5, show_default=True)
+@click.option("--n_boot", type=int, default=1000, show_default=True)
+def calibrate(
+    results: Path, splits: Path, seed: int | None, n_folds: int, n_boot: int
+) -> None:
+    """
+    Fit and check the temperature of the per-tick win probability (val only).
+
+    Reads the validation ticks written by ``crosscheck``; no model is run.
+
+    Parameters
+    ----------
+    results : Path
+        ``final_results.json`` of the experiment.
+    splits : Path
+        Split manifest (series ids of the validation games).
+    seed : int | None
+        Model seed; None is the served seed.
+    n_folds : int
+        Folds of series for the cross-fitted scores.
+    n_boot : int
+        Bootstrap replicates of the intervals.
+
+    Raises
+    ------
+    click.ClickException
+        If the validation ticks are missing or the manifest differs from
+        training.
+    """
+    from latent_trainer.analysis.eda.style import apply_style, save_figure
+    from latent_trainer.evaluation.calibration import (
+        calibration_table,
+        cross_fit,
+        fit_temperature,
+        plot_calibration,
+        reliability_table,
+    )
+
+    info = json.loads(results.read_text())
+    seed = info["served"]["seed"] if seed is None else seed
+    experiment_dir = OUTPUT_DIR / "eval" / results.parent.name
+    ticks_path = experiment_dir / "val" / f"s{seed}" / "ticks.parquet"
+    if not ticks_path.exists():
+        raise click.ClickException(f"{ticks_path} missing; run crosscheck first.")
+    manifest = SplitManifest.load(splits)
+    best = json.loads((results.parent / "best_config.json").read_text())
+    if best.get("splits_sha256", manifest.sha256()) != manifest.sha256():
+        raise click.ClickException(f"{splits} is not the manifest used in training")
+
+    ticks = pd.read_parquet(ticks_path)
+    series_of = {
+        ref.replay_id: ref.series or ref.replay_id for ref in manifest.refs("val")
+    }
+    unknown = set(ticks["replay_id"]) - set(series_of)
+    if unknown:
+        raise click.ClickException(f"{len(unknown)} ticked games are not in val")
+    ticks["series"] = ticks["replay_id"].map(series_of)
+
+    labels, logits = ticks["label"].to_numpy(), ticks["logit"].to_numpy()
+    ticks["logit_cal"], fold_t = cross_fit(
+        labels, logits, ticks["series"].to_numpy(), n_folds
+    )
+    temperature = fit_temperature(labels, logits)
+
+    out_dir = experiment_dir / "calibration_val"
+    tables, figures = out_dir / "tables", out_dir / "figures"
+    tables.mkdir(parents=True, exist_ok=True)
+    table = calibration_table(ticks, n_boot=n_boot)
+    table.to_csv(tables / "calibration.csv", index=False)
+    reliability = reliability_table(ticks)
+    reliability.to_csv(tables / "reliability.csv", index=False)
+    apply_style()
+    save_figure(plot_calibration(table, reliability), figures, "calibration")
+    (out_dir / "temperature.json").write_text(
+        json.dumps(
+            {
+                "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "results": str(results),
+                "seed": seed,
+                "temperature": temperature,
+                "fold_temperatures": fold_t,
+                "n_folds": n_folds,
+                "ticks": str(ticks_path),
+                "n_games": int(ticks["replay_id"].nunique()),
+                "n_ticks": len(ticks),
+                "splits_sha256": manifest.sha256(),
+                "usage": "p_win = sigmoid(logit / temperature)",
+            },
+            indent=2,
+        )
+    )
+    shown = table[table["scope"] != "minute"].copy()
+    shown = pd.concat([shown, table[table["minute"].isin([2, 5, 10, 15, 20])]])
+    columns = [
+        "scope",
+        "minute",
+        "n_games",
+        "ece_raw",
+        "ece_cal",
+        "ece_cal_lo",
+        "ece_cal_hi",
+    ]
+    click.echo(
+        f"Temperature {temperature:.3f} (folds {', '.join(f'{t:.3f}' for t in fold_t)})"
+    )
+    click.echo(shown[columns].round(3).to_string(index=False))
+    click.echo(f"\nDone. Outputs in {out_dir}/")
 
 
 if __name__ == "__main__":
