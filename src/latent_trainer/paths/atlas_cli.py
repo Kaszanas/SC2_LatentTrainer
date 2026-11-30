@@ -1,0 +1,437 @@
+"""Click commands of the latent atlas: export per-tick latents, then draw them."""
+
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+
+import click
+import numpy as np
+import torch
+
+from latent_trainer.settings import DATA_DIR, OUTPUT_DIR
+
+DEFAULT_RESULTS = OUTPUT_DIR / "hpo" / "event_v1" / "final_results.json"
+DEFAULT_MINUTES = "1,2,3,5,8,10,12"
+
+
+def _checkpoint(results: Path, seed: int | None) -> tuple[int, Path]:
+    """
+    Return the seed and checkpoint of one final model.
+
+    Parameters
+    ----------
+    results : Path
+        ``final_results.json`` of the experiment.
+    seed : int | None
+        Seed of the model; None is the served seed.
+
+    Returns
+    -------
+    tuple[int, Path]
+        Seed and checkpoint path.
+
+    Raises
+    ------
+    click.ClickException
+        If no final model has that seed.
+    """
+    info = json.loads(results.read_text())
+    seed = info["served"]["seed"] if seed is None else seed
+    for run in info["runs"]:
+        if run["seed"] == seed:
+            return seed, Path(run["checkpoint"])
+    raise click.ClickException(f"no final model with seed {seed} in {results}")
+
+
+def _latents_dir(results: Path) -> Path:
+    """
+    Return the latent export directory of an experiment.
+
+    Parameters
+    ----------
+    results : Path
+        ``final_results.json`` of the experiment.
+
+    Returns
+    -------
+    Path
+        ``output/eval/<experiment>/latents``.
+    """
+    return OUTPUT_DIR / "eval" / results.parent.name / "latents"
+
+
+# export-latents
+@click.command("export-latents")
+@click.option(
+    "--results",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=DEFAULT_RESULTS,
+    show_default=True,
+    help="final_results.json of the event model.",
+)
+@click.option(
+    "--cache",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=DATA_DIR / "cached_dataset_events.pt",
+    show_default=True,
+)
+@click.option(
+    "--split",
+    "splits",
+    type=click.Choice(["val", "train"]),
+    multiple=True,
+    default=("val", "train"),
+    show_default=True,
+    help="Splits to export (test is never exported).",
+)
+@click.option("--seed", type=int, default=None, help="Model seed (default: served).")
+@click.option("--batch_size", type=int, default=32, show_default=True)
+@click.option("--force", is_flag=True, help="Overwrite existing exports.")
+def cmd_export_latents(
+    results: Path,
+    cache: Path,
+    splits: tuple[str, ...],
+    seed: int | None,
+    batch_size: int,
+    force: bool,
+) -> None:
+    """
+    Export both players' latents at every tick of every game of a split.
+
+    Parameters
+    ----------
+    results : Path
+        ``final_results.json`` of the event model.
+    cache : Path
+        ``events`` cache the model was trained on.
+    splits : tuple[str, ...]
+        Splits to export.
+    seed : int | None
+        Model seed; None is the served seed.
+    batch_size : int
+        Games per forward pass.
+    force : bool
+        Overwrite existing exports.
+
+    Raises
+    ------
+    click.ClickException
+        If the cache differs from the one the model was trained on, or an
+        export exists and ``force`` is not set.
+    """
+    from latent_trainer.evaluation.predict import load_event_model
+    from latent_trainer.features.data_utils import load_event_cache
+    from latent_trainer.paths.latents import encode_ticks
+    from latent_trainer.tracking.mlflow_utils import file_sha256, run_provenance
+
+    seed, checkpoint = _checkpoint(results, seed)
+    out_dir = _latents_dir(results)
+    stems = {split: out_dir / f"{split}_s{seed}" for split in splits}
+    existing = [s for s in stems.values() if s.with_suffix(".json").exists()]
+    if existing and not force:
+        raise click.ClickException(f"{existing[0]} exists; use --force to redo.")
+
+    click.echo("Checking the cache against training ...")
+    cache_sha = file_sha256(cache)
+    best = json.loads((results.parent / "best_config.json").read_text())
+    if cache_sha != best["cache_sha256"]:
+        raise click.ClickException(
+            f"{cache} has sha256 {cache_sha[:12]}, "
+            f"training used {best['cache_sha256'][:12]}"
+        )
+    bundle = load_event_cache(cache)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = load_event_model(checkpoint, device)
+    provenance = run_provenance(seed, bundle.splits_sha256, cache_sha, cache)
+
+    for split, stem in stems.items():
+        start = time.time()
+        click.echo(f"Encoding {split} ...")
+        latents = encode_ticks(
+            model,
+            getattr(bundle, split),
+            bundle.split_ids[split],
+            device,
+            batch_size=batch_size,
+        )
+        latents.save(
+            stem,
+            {
+                "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "results": str(results),
+                "checkpoint": str(checkpoint),
+                "seed": seed,
+                "split": split,
+                "cache": str(cache),
+                "cache_sha256": cache_sha,
+                "splits_sha256": bundle.splits_sha256,
+                "git_commit": provenance["prov_git_commit"],
+                "git_dirty": provenance["prov_git_dirty"],
+                "seconds": round(time.time() - start, 1),
+            },
+        )
+        click.echo(
+            f"  {split}: {latents.meta['game'].nunique()} games, "
+            f"{len(latents.meta)} ticks -> {stem}.npz"
+        )
+
+
+# atlas
+@click.command("atlas")
+@click.option(
+    "--results",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=DEFAULT_RESULTS,
+    show_default=True,
+    help="final_results.json of the event model (its exported latents are read).",
+)
+@click.option("--seed", type=int, default=None, help="Model seed (default: served).")
+@click.option(
+    "--minutes",
+    type=str,
+    default=DEFAULT_MINUTES,
+    show_default=True,
+    help="Comma-separated snapshot game minutes.",
+)
+@click.option(
+    "--probe_step_s",
+    type=float,
+    default=30.0,
+    show_default=True,
+    help="Probe the latents every this many game seconds.",
+)
+@click.option(
+    "--probe_max_min",
+    type=float,
+    default=20.0,
+    show_default=True,
+    help="Last game minute probed.",
+)
+@click.option(
+    "--max_points",
+    type=int,
+    default=30_000,
+    show_default=True,
+    help="Training player-states each projection is fitted on.",
+)
+@click.option(
+    "--matchup",
+    type=str,
+    default=None,
+    help="Only one matchup (e.g. PvT); default pools every matchup.",
+)
+@click.option(
+    "--methods",
+    type=str,
+    default="outcome,pca,umap",
+    show_default=True,
+    help="Comma-separated projections.",
+)
+@click.option(
+    "--per_group",
+    type=int,
+    default=1,
+    show_default=True,
+    help="Example games per WPA group in the trajectory figure.",
+)
+@click.option("--style", type=str, default="default", show_default=True)
+@click.option("--random_state", type=int, default=42, show_default=True)
+@click.option(
+    "--output_dir",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Defaults to output/eval/<experiment>/atlas_val[/<matchup>].",
+)
+def cmd_atlas(
+    results: Path,
+    seed: int | None,
+    minutes: str,
+    probe_step_s: float,
+    probe_max_min: float,
+    max_points: int,
+    matchup: str | None,
+    methods: str,
+    per_group: int,
+    style: str,
+    random_state: int,
+    output_dir: Path | None,
+) -> None:
+    """
+    Draw the latent atlas of validation games from the exported latents.
+
+    Projections and probes are fitted on training latents only.
+
+    Parameters
+    ----------
+    results : Path
+        ``final_results.json`` of the event model.
+    seed : int | None
+        Model seed; None is the served seed.
+    minutes : str
+        Snapshot minutes.
+    probe_step_s : float
+        Probe spacing in game seconds.
+    probe_max_min : float
+        Last probed game minute.
+    max_points : int
+        Training player-states per projection fit.
+    matchup : str | None
+        Only this matchup.
+    methods : str
+        Projections to draw.
+    per_group : int
+        Example games per WPA group in the trajectory figure.
+    style : str
+        Paper style preset.
+    random_state : int
+        Seed of samples, UMAP and probes.
+    output_dir : Path | None
+        Output directory.
+
+    Raises
+    ------
+    click.ClickException
+        If the latents were not exported, or a matchup has no games.
+    """
+    from latent_trainer.analysis.eda.style import apply_style, save_figure
+    from latent_trainer.paths.atlas import (
+        END,
+        fit_projections,
+        plot_separation,
+        plot_snapshots,
+        plot_trajectories,
+        probe_table,
+        snapshot_table,
+        trajectory_table,
+    )
+    from latent_trainer.paths.latents import TickLatents
+
+    seed, _ = _checkpoint(results, seed)
+    stems = {
+        split: _latents_dir(results) / f"{split}_s{seed}" for split in ("train", "val")
+    }
+    for stem in stems.values():
+        if not stem.with_suffix(".json").exists():
+            raise click.ClickException(f"{stem}.npz missing; run export-latents first.")
+    snapshot_minutes = tuple(float(m) for m in minutes.split(","))
+    method_names = tuple(m.strip() for m in methods.split(",") if m.strip())
+    experiment = results.parent.name
+    output_dir = output_dir or (
+        OUTPUT_DIR / "eval" / experiment / "atlas_val" / (matchup or "")
+    )
+    tables = output_dir / "tables"
+    figures = output_dir / "figures"
+    tables.mkdir(parents=True, exist_ok=True)
+    apply_style(style)
+
+    click.echo("Loading latents ...")
+    train, val = TickLatents.load(stems["train"]), TickLatents.load(stems["val"])
+    if matchup is not None:
+        for latents in (train, val):
+            keep = np.flatnonzero(latents.meta["matchup"].to_numpy() == matchup)
+            latents.mu = latents.mu[keep]
+            latents.meta = latents.meta.iloc[keep].reset_index(drop=True)
+        if len(val.meta) == 0 or len(train.meta) == 0:
+            raise click.ClickException(f"no games of matchup {matchup}")
+
+    click.echo(
+        f"Fitting projections ({', '.join(method_names)}) on training states ..."
+    )
+    projections = fit_projections(
+        train,
+        max_s=max(snapshot_minutes) * 60.0,
+        max_points=max_points,
+        seed=random_state,
+        methods=method_names,
+    )
+    # Last column: each game's end state, as in the paper's maps.
+    snapshots = snapshot_table(val, projections, (*snapshot_minutes, END))
+    snapshots.to_csv(tables / "snapshots.csv", index=False)
+    for method in method_names:
+        save_figure(
+            plot_snapshots(snapshots, projections, method),
+            figures,
+            f"snapshots_{method}",
+        )
+        save_figure(
+            plot_snapshots(
+                snapshots, projections, method, color_by="race", views=("free",)
+            ),
+            figures,
+            f"snapshots_{method}_free_by_race",
+        )
+
+    click.echo("Probing the latents over game time ...")
+    times = np.arange(probe_step_s, probe_max_min * 60.0 + 1e-6, probe_step_s)
+    probe = probe_table(train, val, times, seed=random_state)
+    probe.to_csv(tables / "probe.csv", index=False)
+    save_figure(plot_separation(probe), figures, "separation")
+
+    examples_path = (
+        OUTPUT_DIR / "eval" / experiment / "wpa_val" / "tables" / "examples.json"
+    )
+    trajectory_games = None
+    if examples_path.exists() and matchup is None:
+        examples = json.loads(examples_path.read_text())
+        trajectory_games = {
+            group: games[:per_group] for group, games in examples.items() if games
+        }
+        # Own - opponent on the winner axis: x reads as "how far ahead".
+        method = "outcome" if "outcome" in method_names else method_names[0]
+        projection = projections[("pair", method)]
+        tracks = trajectory_table(val, projection, trajectory_games)
+        tracks.to_csv(tables / "trajectories.csv", index=False)
+        background = snapshots[
+            (snapshots["view"] == "pair")
+            & (snapshots["method"] == method)
+            & (snapshots["minute"] != END)
+        ]
+        save_figure(
+            plot_trajectories(tracks, background, projection),
+            figures,
+            f"trajectories_{method}",
+        )
+    else:
+        click.echo("  trajectories skipped (no WPA examples.json, or a matchup filter)")
+
+    (output_dir / "run_info.json").write_text(
+        json.dumps(
+            {
+                "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "results": str(results),
+                "seed": seed,
+                "latents": {split: str(stem) for split, stem in stems.items()},
+                "matchup": matchup,
+                "minutes": list(snapshot_minutes),
+                "methods": list(method_names),
+                "probe_step_s": probe_step_s,
+                "probe_max_min": probe_max_min,
+                "max_points": max_points,
+                "random_state": random_state,
+                "trajectory_games": trajectory_games,
+                "explained_variance": {
+                    f"{name}_{method}": list(p.explained)
+                    for (name, method), p in projections.items()
+                    if p.explained is not None
+                },
+            },
+            indent=2,
+        )
+    )
+    columns = [
+        "t_s",
+        "n_val",
+        "auc_model",
+        "auc_supervised",
+        "auc_pair",
+        "auc_free",
+        "auc_free_pair",
+        "race_acc_free",
+        "race_majority",
+    ]
+    shown = probe[probe["t_s"].isin([m * 60.0 for m in snapshot_minutes])]
+    click.echo("\nValidation AUC by view (probes fitted on train):")
+    click.echo(shown[columns].round(3).to_string(index=False))
+    click.echo(f"\nDone. Outputs in {output_dir}/")

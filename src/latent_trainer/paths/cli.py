@@ -582,3 +582,8 @@ cli.add_command(cmd_compare_event)
 cli.add_command(cmd_tune)
 cli.add_command(cmd_compare_datasets)
 cli.add_command(cmd_replot)
+
+from latent_trainer.paths.atlas_cli import cmd_atlas, cmd_export_latents  # noqa: E402
+
+cli.add_command(cmd_export_latents)
+cli.add_command(cmd_atlas)
