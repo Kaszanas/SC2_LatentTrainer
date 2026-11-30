@@ -224,7 +224,31 @@ def grid_feature_names(loops: np.ndarray, channels: list[str]) -> list[str]:
     return names
 
 
-def anchor_rank_scale(scale: np.ndarray, n_times: int) -> np.ndarray:
+def is_advice_channel(name: str) -> bool:
+    """
+    Tell whether a channel can be offered to a player as advice.
+
+    FriendlyFire channels (own units and buildings destroyed by oneself) are a
+    side effect of other play, not a decision; ``pac_has_latency`` is a 0/1
+    helper flag beside ``pac_latency_s``. The model still reads and decodes
+    them; they are only never ranked as feedback.
+
+    Parameters
+    ----------
+    name : str
+        Stat channel name.
+
+    Returns
+    -------
+    bool
+        False for channels that are never ranked as feedback.
+    """
+    return "FriendlyFire" not in name and name != "pac_has_latency"
+
+
+def anchor_rank_scale(
+    scale: np.ndarray, n_times: int, unranked: np.ndarray | None = None
+) -> np.ndarray:
     """
     Return each channel's anchor-tick std, repeated at every grid time.
 
@@ -241,14 +265,19 @@ def anchor_rank_scale(scale: np.ndarray, n_times: int) -> np.ndarray:
         second-to-last time is the anchor, the last the forecast).
     n_times : int
         Number of grid times ``T``.
+    unranked : np.ndarray | None
+        Channels never ranked as feedback, ``[C]`` bool; they get an infinite
+        scale at every time, by default None.
 
     Returns
     -------
     np.ndarray
         ``[T * C]``; the anchor row tiled over all times.
     """
-    per_time = scale.reshape(n_times, -1)
-    return np.tile(per_time[-2], n_times)
+    anchor = scale.reshape(n_times, -1)[-2].copy()
+    if unranked is not None:
+        anchor[unranked] = np.inf
+    return np.tile(anchor, n_times)
 
 
 @dataclass

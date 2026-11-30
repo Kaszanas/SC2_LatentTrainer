@@ -27,6 +27,7 @@ from latent_trainer.paths.adapter import (
     anchor_rank_scale,
     decode_grid,
     grid_feature_names,
+    is_advice_channel,
 )
 from latent_trainer.paths.compare.results import MethodSpec
 from latent_trainer.paths.compare.runners import run_method
@@ -36,6 +37,8 @@ from latent_trainer.paths.event_data import (
     encode_at_anchor,
     feature_scale,
     matchup_banks,
+    unranked_channels,
+    values_at,
 )
 
 VOCAB = ["<PAD>", "<UNK>", "Marine", "SCV", "Zergling"]
@@ -217,7 +220,7 @@ def test_feature_scale_is_the_std_of_each_players_last_tick(setup):
     split, _, _ = setup
     keep = np.array([0, 5])
     loops = np.array([3 * TICK + 10, 5 * TICK])
-    scale = feature_scale(split, np.array([0, 1]), loops, keep)
+    scale = feature_scale(values_at(split, np.array([0, 1]), loops, keep))
     offsets = split.stat_offsets.numpy()
     values = split.stat_values.numpy()
     rows = []
@@ -350,7 +353,7 @@ def test_a_feature_no_reference_game_varies_on_gets_infinite_scale(setup):
     constant[:, 0] = 7.0
     flat = EventSplit(**{**split.__dict__, "stat_values": constant})
     scale = feature_scale(
-        flat, np.array([0, 1]), np.array([3 * TICK]), np.array([0, 5])
+        values_at(flat, np.array([0, 1]), np.array([3 * TICK]), np.array([0, 5]))
     )
     assert scale[0] == np.inf and np.isfinite(scale[1])
 
@@ -361,3 +364,39 @@ def test_rank_scale_uses_each_channels_spread_at_the_anchor():
     np.testing.assert_array_equal(
         anchor_rank_scale(scale, n_times=3), [2.0, 300.0, 2.0, 300.0, 2.0, 300.0]
     )
+    np.testing.assert_array_equal(
+        anchor_rank_scale(scale, n_times=3, unranked=np.array([False, True])),
+        [2.0, np.inf, 2.0, np.inf, 2.0, np.inf],
+    )
+    assert scale[3] == 300.0  # the input is not modified
+
+
+def test_friendly_fire_and_the_latency_flag_are_not_advice():
+    """Side effects and helper flags are never offered as advice."""
+    assert not is_advice_channel("mineralsFriendlyFireTechnology")
+    assert not is_advice_channel("vespeneFriendlyFireArmy")
+    assert not is_advice_channel("pac_has_latency")
+    assert is_advice_channel("pac_latency_s")
+    assert is_advice_channel("mineralsKilledEconomy")
+    assert is_advice_channel("workersActiveCount")
+
+
+def test_unranked_channels_are_non_advice_or_constant_at_the_anchor():
+    """A channel is unranked when it is not advice or 99% of players share a value."""
+    rng = np.random.default_rng(0)
+    n = 1000
+    rare = np.zeros(n)
+    rare[:20] = 5.0  # 2% of players: a real, uncommon event stays rankable
+    constant = np.zeros(n)
+    constant[:5] = 1.0  # 0.5%: effectively constant
+    anchor = np.stack([rng.normal(size=n), rare, constant, rng.normal(size=n)], 1)
+    names = [
+        "workersActiveCount",
+        "mineralsKilledEconomy",
+        "vespeneLostEconomy",
+        "mineralsFriendlyFireArmy",
+    ]
+    unranked = unranked_channels(anchor, names)
+    assert list(unranked) == ["vespeneLostEconomy", "mineralsFriendlyFireArmy"]
+    assert unranked["mineralsFriendlyFireArmy"] == "not advice"
+    assert unranked["vespeneLostEconomy"].startswith("constant at the anchor (99.5%")

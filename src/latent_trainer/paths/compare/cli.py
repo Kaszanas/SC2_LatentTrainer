@@ -461,7 +461,7 @@ def cmd_compare_event(
     print(f"Output: {output_dir}")
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    report, records = run_event_comparison(
+    report, records, unranked = run_event_comparison(
         checkpoint=checkpoint,
         cache_path=cache,
         anchor_s=anchor_min * 60.0,
@@ -489,6 +489,7 @@ def cmd_compare_event(
                 "top_k": top_k,
                 "seed": seed,
                 "methods": [s.name for s in method_specs],
+                "unranked_channels": unranked,
             },
             indent=2,
         )

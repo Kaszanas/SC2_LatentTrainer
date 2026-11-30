@@ -30,6 +30,7 @@ from latent_trainer.paths.adapter import (
     anchor_rank_scale,
     decode_grid,
     grid_feature_names,
+    is_advice_channel,
 )
 from latent_trainer.paths.compare.results import (
     ComparisonReport,
@@ -42,6 +43,8 @@ from latent_trainer.paths.compare.runners import run_method
 # strategies average the 50 winners whose beaten opponent is closest).
 MIN_BANK = 50
 KDE_BANDWIDTH = 0.5
+# A channel is constant at the anchor (never ranked) above this share at one value.
+MAX_SHARE = 0.99
 
 
 @dataclass
@@ -115,13 +118,13 @@ def encode_at_anchor(
     )
 
 
-def feature_scale(
+def values_at(
     split: EventSplit, replays: np.ndarray, loops: np.ndarray, keep: np.ndarray
 ) -> np.ndarray:
     """
-    Return the raw-unit std of each decoded feature over reference games.
+    Return every reference player's raw stats at the grid loops.
 
-    Each player's value at a grid loop is their last tick at or before it.
+    Each player's value at a loop is their last tick at or before it.
 
     Parameters
     ----------
@@ -137,9 +140,7 @@ def feature_scale(
     Returns
     -------
     np.ndarray
-        Std per (time, channel), time-major, ``[T * C]``; ``inf`` where the
-        reference games never vary (or have no value), so such a feature is
-        never ranked as feedback or counted as changed.
+        ``[2 * len(replays), T, C]`` float64; NaN before a player's first tick.
     """
     offsets = split.stat_offsets.numpy()
     stat_loops = split.stat_loops.numpy()
@@ -152,10 +153,68 @@ def feature_scale(
             picked = values[start + np.clip(at, 0, None)].astype(np.float64)
             picked[at < 0] = np.nan
             rows.append(picked)
-    std = np.nanstd(np.stack(rows), axis=0)  # [T, C]
+    return np.stack(rows)
+
+
+def feature_scale(values: np.ndarray) -> np.ndarray:
+    """
+    Return the raw-unit std of each decoded feature over reference players.
+
+    Parameters
+    ----------
+    values : np.ndarray
+        Output of :func:`values_at`, ``[M, T, C]``.
+
+    Returns
+    -------
+    np.ndarray
+        Std per (time, channel), time-major, ``[T * C]``; ``inf`` where the
+        reference games never vary (or have no value), so such a feature is
+        never ranked as feedback or counted as changed.
+    """
+    std = np.nanstd(values, axis=0)  # [T, C]
     # A feature no reference game varies on is never ranked or counted:
     std[~(std > 0)] = np.inf
     return std.reshape(-1)
+
+
+def unranked_channels(
+    anchor_values: np.ndarray, channels: list[str], max_share: float = MAX_SHARE
+) -> dict[str, str]:
+    """
+    Return the channels never ranked as feedback at an anchor, with the reason.
+
+    A channel is left out when it is not advice (:func:`is_advice_channel`) or
+    when at least ``max_share`` of the reference players share one value at
+    the anchor tick (a constant channel: any decoded change is noise).
+
+    Parameters
+    ----------
+    anchor_values : np.ndarray
+        Reference players' raw stats at the anchor tick, ``[M, C]``.
+    channels : list[str]
+        Channel names, length ``C``.
+    max_share : float
+        Largest share of players at one value a ranked channel may have, by
+        default 0.99.
+
+    Returns
+    -------
+    dict[str, str]
+        Channel name to reason, in channel order.
+    """
+    unranked = {}
+    for column, name in enumerate(channels):
+        if not is_advice_channel(name):
+            unranked[name] = "not advice"
+            continue
+        present = anchor_values[:, column]
+        present = present[~np.isnan(present)]
+        _, counts = np.unique(present, return_counts=True)
+        share = counts.max() / len(present) if len(present) else 1.0
+        if share >= max_share:
+            unranked[name] = f"constant at the anchor ({share:.1%} share one value)"
+    return unranked
 
 
 @dataclass
@@ -251,7 +310,7 @@ def run_event_comparison(
     top_k: int,
     seed: int,
     device: torch.device,
-) -> tuple[ComparisonReport, list[dict]]:
+) -> tuple[ComparisonReport, list[dict], dict[str, str]]:
     """
     Run the paper's path methods on validation losers at one anchor time.
 
@@ -278,10 +337,10 @@ def run_event_comparison(
 
     Returns
     -------
-    tuple[ComparisonReport, list[dict]]
+    tuple[ComparisonReport, list[dict], dict[str, str]]
         The report (``sample_idx`` is the row in the validation games at the
-        anchor) and one record per analysed game: row, replay index, loser,
-        races.
+        anchor), one record per analysed game (row, replay index, loser,
+        races), and the channels never ranked as feedback with the reason.
 
     Raises
     ------
@@ -305,15 +364,20 @@ def run_event_comparison(
     )
 
     loops = decode_grid(anchor_s)
-    channels = vae.transform.output_names
+    channels = list(vae.transform.output_names)
     names = grid_feature_names(loops, channels)
-    scale = feature_scale(
+    values = values_at(
         bundle.train,
         reference.dataset.replay_indices.numpy(),
         loops,
         vae.transform.keep_index.cpu().numpy(),
     )
-    rank = anchor_rank_scale(scale, len(loops))
+    scale = feature_scale(values)
+    unranked = unranked_channels(values[:, -2], channels)  # -2: the anchor tick
+    rank = anchor_rank_scale(
+        scale, len(loops), np.array([name in unranked for name in channels])
+    )
+    print(f"  never ranked as feedback: {len(unranked)} of {len(channels)} channels")
     grid_loops = torch.as_tensor(loops, device=device)
 
     # Losers whose matchup has enough reference winners:
@@ -400,4 +464,4 @@ def run_event_comparison(
         model_path=checkpoint,
         dataset_path=cache_path,
     )
-    return report, records
+    return report, records, unranked
