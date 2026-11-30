@@ -644,12 +644,14 @@ def test_flat(results: Path, splits: Path, force: bool) -> None:
     rows = []
     for seed, group in long.groupby("seed"):
         labels, logits = group["label"].to_numpy(), group["logit"].to_numpy()
-        rows.append({
-            "seed": seed,
-            "served": seed == info["served"]["seed"],
-            "accuracy": 100 * accuracy(labels, logits),
-            "auc": auc(labels, logits),
-        })
+        rows.append(
+            {
+                "seed": seed,
+                "served": seed == info["served"]["seed"],
+                "accuracy": 100 * accuracy(labels, logits),
+                "auc": auc(labels, logits),
+            }
+        )
     table = pd.DataFrame(rows)
     table.to_csv(out_dir / "per_seed.csv", index=False)
     click.echo(table.round(4).to_string(index=False))
@@ -1221,6 +1223,130 @@ def calibrate(
         f"Temperature {temperature:.3f} (folds {', '.join(f'{t:.3f}' for t in fold_t)})"
     )
     click.echo(shown[columns].round(3).to_string(index=False))
+    click.echo(f"\nDone. Outputs in {out_dir}/")
+
+
+@cli.command()
+@click.option(
+    "--results",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    required=True,
+    help="final_results.json of the experiment.",
+)
+@click.option("--delta", type=float, default=0.10, show_default=True)
+@click.option(
+    "--sensitivity",
+    type=str,
+    default="0.05,0.15",
+    show_default=True,
+    help="Other deltas summarised (comma-separated).",
+)
+def moments(results: Path, delta: float, sensitivity: str) -> None:
+    """
+    Find the moments where validation games turned (no model is run).
+
+    Reads the saved curves (``wpa``) and the temperature (``calibrate``).
+
+    Parameters
+    ----------
+    results : Path
+        ``final_results.json`` of the experiment.
+    delta : float
+        Smallest change of the smoothed win probability that is a moment.
+    sensitivity : str
+        Other deltas whose summaries are written next to the main one.
+
+    Raises
+    ------
+    click.ClickException
+        If the curves or the temperature are missing.
+    """
+    from latent_trainer.analysis.eda.style import apply_style, save_figure
+    from latent_trainer.evaluation.moments import (
+        MomentRule,
+        fight_null,
+        find_moments,
+        kept_steps,
+        plot_moments,
+        rule_dict,
+        summary,
+    )
+    from latent_trainer.evaluation.wpa_report import noise_floor
+
+    experiment_dir = OUTPUT_DIR / "eval" / results.parent.name
+    wpa_dir = experiment_dir / "wpa_val"
+    temperature_path = experiment_dir / "calibration_val" / "temperature.json"
+    for path in (wpa_dir / "curves.parquet", temperature_path):
+        if not path.exists():
+            raise click.ClickException(f"{path} missing; run wpa and calibrate first.")
+    curves = pd.read_parquet(wpa_dir / "curves.parquet")
+    calibration = json.loads(temperature_path.read_text())
+    temperature = float(calibration["temperature"])
+    served = int(json.loads((wpa_dir / "run_info.json").read_text())["served_seed"])
+    if served != calibration["seed"]:
+        raise click.ClickException("curves and temperature come from different seeds")
+
+    # Turning points need a reversal above the quiet-tick noise (90th percentile):
+    served_steps = kept_steps(curves[curves["seed"] == served], temperature)
+    floor = noise_floor(served_steps)
+    tolerance = float(
+        floor.loc[floor["group"] == "no events, no losses", "q90"].iloc[0]
+    )
+    n_games = int(curves["game"].nunique())
+
+    out_dir = experiment_dir / "moments_val"
+    tables, figures = out_dir / "tables", out_dir / "figures"
+    tables.mkdir(parents=True, exist_ok=True)
+    rows, main = [], pd.DataFrame()
+    deltas = [delta, *(float(d) for d in sensitivity.split(",") if d.strip())]
+    for value in deltas:
+        rule = MomentRule(delta=value, tolerance=tolerance)
+        found = find_moments(curves, temperature, rule)
+        # A moment's fight share means something only against random windows
+        # of the same lengths in the same games:
+        null = fight_null(served_steps, found[found["seed"] == served])
+        rows.append(
+            {"delta": value, "main": value == delta}
+            | summary(found, n_games, served)
+            | {"share_fight_random_windows": null}
+        )
+        if value == delta:
+            main, main_rule = found, rule
+    table = pd.DataFrame(rows).sort_values("delta")
+    table.to_csv(tables / "summary.csv", index=False)
+    main.to_parquet(out_dir / "moments.parquet")
+
+    examples = json.loads((wpa_dir / "tables" / "examples.json").read_text())
+    apply_style()
+    save_figure(
+        plot_moments(
+            served_steps,
+            main,
+            {name: games[:1] for name, games in examples.items() if games},
+            served,
+            main_rule.window,
+        ),
+        figures,
+        "moments_examples",
+    )
+    (out_dir / "run_info.json").write_text(
+        json.dumps(
+            {
+                "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "results": str(results),
+                "served_seed": served,
+                "seeds": sorted(int(s) for s in curves["seed"].unique()),
+                "temperature": temperature,
+                "rule": rule_dict(main_rule),
+                "sensitivity_deltas": deltas[1:],
+                "n_games": n_games,
+            },
+            indent=2,
+        )
+    )
+    click.echo(f"Tolerance (quiet-tick q90): {tolerance:.4f}")
+    with pd.option_context("display.width", 220):
+        click.echo(table.round(3).to_string(index=False))
     click.echo(f"\nDone. Outputs in {out_dir}/")
 
 
