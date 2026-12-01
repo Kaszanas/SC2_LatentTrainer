@@ -590,9 +590,11 @@ cli.add_command(cmd_replot)
 from latent_trainer.paths.atlas_cli import (  # noqa: E402
     cmd_atlas,
     cmd_export_latents,
+    cmd_moment_neighbours,
     cmd_train_flow_event,
 )
 
 cli.add_command(cmd_export_latents)
 cli.add_command(cmd_atlas)
 cli.add_command(cmd_train_flow_event)
+cli.add_command(cmd_moment_neighbours)

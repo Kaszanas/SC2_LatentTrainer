@@ -593,3 +593,209 @@ def cmd_train_flow_event(
             f"nearest winner {summary[f'nearest_{name}']:.3f}"
         )
     click.echo(f"\nDone. Checkpoint and tables in {output_dir}/")
+
+
+# moment-neighbours
+@click.command("moment-neighbours")
+@click.option(
+    "--results",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=DEFAULT_RESULTS,
+    show_default=True,
+    help="final_results.json of the event model.",
+)
+@click.option(
+    "--cache",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=DATA_DIR / "cached_dataset_events.pt",
+    show_default=True,
+)
+@click.option("--n_samples", type=int, default=400, show_default=True)
+@click.option(
+    "--seed",
+    type=int,
+    default=42,
+    show_default=True,
+    help="Seed of the moment draw (42 = the moments of compare-moments).",
+)
+@click.option("--k", type=int, default=100, show_default=True)
+@click.option("--delta", type=float, default=0.10, show_default=True)
+@click.option("--min_group", type=int, default=10, show_default=True)
+def cmd_moment_neighbours(
+    results: Path,
+    cache: Path,
+    n_samples: int,
+    seed: int,
+    k: int,
+    delta: float,
+    min_group: int,
+) -> None:
+    """
+    Compare each moment's player with matched training players (val only).
+
+    Uses the moments of ``compare-moments`` (end anchor, same seed). Neighbours
+    are matched on both players' supervised latents at the window's start;
+    what they did is read from the raw cache.
+
+    Parameters
+    ----------
+    results : Path
+        ``final_results.json`` of the event model.
+    cache : Path
+        ``events`` cache.
+    n_samples : int
+        Moments to analyse.
+    seed : int
+        Seed of the moment draw and of the bootstrap.
+    k : int
+        Neighbours per moment.
+    delta : float
+        Win-chance fall that counts as dropping.
+    min_group : int
+        Fewest held-on and dropped neighbours to answer.
+
+    Raises
+    ------
+    click.ClickException
+        If the moments, latents or temperature are missing.
+    """
+    import pandas as pd
+
+    from latent_trainer.features.data_utils import load_event_cache
+    from latent_trainer.paths.adapter import is_advice_channel
+    from latent_trainer.paths.latents import TickLatents
+    from latent_trainer.paths.moment_paths import select_moments
+    from latent_trainer.paths.neighbours import (
+        EVENT_KINDS,
+        StateCache,
+        explain_with_neighbours,
+        top_differences,
+    )
+
+    seed_model, _ = _checkpoint(results, None)
+    experiment_dir = OUTPUT_DIR / "eval" / results.parent.name
+    moments_path = experiment_dir / "moments_val" / "moments.parquet"
+    temperature_path = experiment_dir / "calibration_val" / "temperature.json"
+    stems = {
+        split: _latents_dir(results) / f"{split}_s{seed_model}"
+        for split in ("train", "val")
+    }
+    needed = [moments_path, temperature_path]
+    needed += [stem.with_suffix(".json") for stem in stems.values()]
+    for path in needed:
+        if not path.exists():
+            raise click.ClickException(f"{path} missing.")
+    moments = select_moments(
+        pd.read_parquet(moments_path), seed_model, n_samples, seed, anchor="end"
+    )
+    temperature = float(json.loads(temperature_path.read_text())["temperature"])
+    click.echo("Loading latents and cache ...")
+    train, val = TickLatents.load(stems["train"]), TickLatents.load(stems["val"])
+    bundle = load_event_cache(cache)
+    type_ids = {name: i for i, name in enumerate(bundle.event_type_names)}
+    kind_types = {
+        kind: np.array([type_ids[name] for name in names])
+        for kind, names in EVENT_KINDS.items()
+    }
+    train_cache, val_cache = StateCache(train), StateCache(val)
+    rng = np.random.default_rng(seed)
+    summaries, items = [], []
+    started = time.time()
+    for count, moment in enumerate(moments.itertuples(), start=1):
+        summary, found = explain_with_neighbours(
+            moment,
+            train,
+            val,
+            bundle.train,
+            bundle.val,
+            train_cache,
+            val_cache,
+            list(bundle.stat_channel_names),
+            list(bundle.unit_vocab),
+            kind_types,
+            temperature,
+            rng,
+            k=k,
+            delta=delta,
+            min_group=min_group,
+        )
+        top = top_differences(found, is_advice_channel)
+        stat_top = top[top["kind"] == "stat"] if len(top) else top
+        if len(stat_top):
+            summary["top_item"] = stat_top.iloc[0]["item"]
+            summary["top_effect"] = stat_top.iloc[0]["effect"]
+        summary["top_items"] = "|".join(f"{r.kind}:{r.item}" for r in top.itertuples())
+        summaries.append(summary)
+        items.append(found)
+        if count % 50 == 0 or count == len(moments):
+            click.echo(f"  [{count}/{len(moments)}] {time.time() - started:.0f} s")
+
+    out_dir = experiment_dir / "neighbours_val"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    columns = ["sample_idx", "game", "player", "kind", "fight", "start_s", "end_s"]
+    per_moment = pd.DataFrame(summaries).merge(moments[columns], on="sample_idx")
+    per_moment.to_csv(out_dir / "per_moment.csv", index=False)
+    found_items = [frame for frame in items if len(frame)]
+    if found_items:
+        pd.concat(found_items, ignore_index=True).to_parquet(out_dir / "items.parquet")
+
+    # Agreement with Part A (same moments, same sample_idx):
+    causes = experiment_dir / "moment_causes_val" / "tables" / "per_moment.csv"
+    agreement = None
+    causes_info = causes.parent.parent / "run_info.json"
+    same_draw = causes_info.exists() and {
+        key: json.loads(causes_info.read_text()).get(key)
+        for key in ("n_samples", "seed")
+    } == {"n_samples": n_samples, "seed": seed}
+    # sample_idx only names the same moments when both used the same draw:
+    if causes.exists() and same_draw and "top_item" in per_moment:
+        part_a = pd.read_csv(causes)[["sample_idx", "top_own_channel"]]
+        joined = per_moment.merge(part_a, on="sample_idx")
+        answered = joined[~joined["abstain"] & joined["top_item"].notna()]
+        in_top3 = [
+            f"stat:{a}" in str(items_).split("|")
+            for a, items_ in zip(answered["top_own_channel"], answered["top_items"])
+        ]
+        agreement = {
+            "moments": len(answered),
+            "top1": float((answered["top_item"] == answered["top_own_channel"]).mean()),
+            "a_in_c_top3": float(np.mean(in_top3)) if in_top3 else None,
+        }
+    (out_dir / "run_info.json").write_text(
+        json.dumps(
+            {
+                "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "results": str(results),
+                "seed_model": seed_model,
+                "moments": "compare-moments --anchor end, same seed",
+                "n_samples": n_samples,
+                "seed": seed,
+                "k": k,
+                "delta": delta,
+                "min_group": min_group,
+                "temperature": temperature,
+                "agreement_with_part_a": agreement,
+                "seconds": round(time.time() - started, 1),
+            },
+            indent=2,
+        )
+    )
+    answered = per_moment[~per_moment["abstain"]]
+    click.echo(
+        f"\nAnswered {len(answered)} of {len(per_moment)} moments "
+        f"(median held {answered['n_held'].median():.0f}, "
+        f"dropped {answered['n_dropped'].median():.0f} of {k} neighbours)"
+    )
+    click.echo(
+        "Moments with at least one separated difference: "
+        f"{(answered['top_items'] != '').mean():.0%}"
+    )
+    if "top_item" in answered:
+        click.echo("Most frequent top stat difference:")
+        click.echo(answered["top_item"].value_counts().head(8).to_string())
+    if agreement:
+        click.echo(
+            f"\nAgreement with Part A: same top channel {agreement['top1']:.0%}; "
+            f"A's top cause in C's top 3 {agreement['a_in_c_top3']:.0%}"
+        )
+    click.echo(f"\nDone. Outputs in {out_dir}/")
