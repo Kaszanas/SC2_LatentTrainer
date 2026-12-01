@@ -178,3 +178,16 @@ def test_optimal_transport_runs_when_asked_for_more_opponents_than_exist():
         k_opponents=50,
     )
     assert path.shape == (4, 3) and np.isfinite(path).all()
+
+
+def test_nearest_target_handles_small_banks_and_a_single_neighbour():
+    """More neighbours than winners uses all; k = 1 returns that winner."""
+    from latent_trainer.paths.data import nearest_winning_target
+
+    win = torch.tensor([[0.0, 0.0], [10.0, 10.0], [1.0, 1.0]])
+    start = torch.tensor([0.2, 0.2])
+    torch.testing.assert_close(nearest_winning_target(start, win, k=15), win.mean(0))
+    torch.testing.assert_close(nearest_winning_target(start, win, k=1), win[0])
+    torch.testing.assert_close(
+        nearest_winning_target(start, win, k=2), win[[0, 2]].mean(0)
+    )

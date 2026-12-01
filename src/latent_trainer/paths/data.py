@@ -77,7 +77,7 @@ def nearest_winning_target(sample_z, win_latents, k=5) -> torch.Tensor:
     win_latents : torch.Tensor
         Winning latents, ``[N, D]``.
     k : int
-        Number of neighbours, by default 5.
+        Number of neighbours, by default 5; at most the number of winners.
 
     Returns
     -------
@@ -85,8 +85,9 @@ def nearest_winning_target(sample_z, win_latents, k=5) -> torch.Tensor:
         Mean of the nearest winners, ``[D]``.
     """
     dists = torch.cdist(sample_z.unsqueeze(0), win_latents.unsqueeze(0)).squeeze(0)
-    _, indices = dists.topk(k, largest=False)
-    return win_latents[indices.squeeze()].mean(dim=0)
+    _, indices = dists.topk(min(k, len(win_latents)), largest=False)
+    # indices is [1, k]; row 0 keeps a [k, D] selection even when k == 1:
+    return win_latents[indices[0]].mean(dim=0)
 
 
 def opponent_filtered_win_target(

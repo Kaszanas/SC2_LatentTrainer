@@ -954,6 +954,7 @@ def cmd_tune_event(
     best: dict[str, dict] = {}
     trials = []
     started = time.time()
+    moments.to_parquet(output_dir / "tuning_moments.parquet")
     for spec in method_specs:
         print(f"\n{spec.name}: {n_trials} trials ...")
         params, table = tune_event_method(spec, evaluate, n_trials, penalty, seed)
@@ -964,10 +965,12 @@ def cmd_tune_event(
             f"  best objective {top['objective']:.3f} (gain {top['gain']:.3f}, "
             f"drift {top['drift']:.3f}); {params}"
         )
+        # Saved after every method, so an interrupted run keeps what finished:
+        pd.concat(trials, ignore_index=True).to_csv(
+            output_dir / "trials.csv", index=False
+        )
+        save_config(best, output_dir / "best_configs.json")
     all_trials = pd.concat(trials, ignore_index=True)
-    all_trials.to_csv(output_dir / "trials.csv", index=False)
-    save_config(best, output_dir / "best_configs.json")
-    moments.to_parquet(output_dir / "tuning_moments.parquet")
     apply_style()
     save_figure(
         plot_tradeoff(all_trials, [s.name for s in method_specs]),
