@@ -48,6 +48,8 @@ def path_gradient_ascent(
     n_waypoints: int = 10,
     convergence_threshold: float = 0.95,
     device: torch.device | None = None,
+    check_every: int = 50,
+    verbose: bool = True,
 ) -> np.ndarray:
     """
     Climb P(win) with momentum, regularised by a differentiable KDE density.
@@ -82,6 +84,11 @@ def path_gradient_ascent(
         P(win) at which to stop, by default 0.95.
     device : torch.device | None
         Device; None picks CUDA if available.
+    check_every : int
+        Steps between stopping checks (the first 5 steps are always checked),
+        by default 50; 1 stops right at the target.
+    verbose : bool
+        Print P(win) at each check, by default True.
 
     Returns
     -------
@@ -130,18 +137,20 @@ def path_gradient_ascent(
             trajectory.append(z.detach().cpu().numpy().copy())
 
         # Convergence check
-        if step % 50 == 0 or step < 5:
+        if step % check_every == 0 or step < 5:
             with torch.no_grad():
                 if score_fn is not None:
                     current_p = score_fn(z.unsqueeze(0)).squeeze().item()
                 else:
                     current_p = torch.sigmoid(logit_fn(z.unsqueeze(0))).squeeze().item()
-            print(
-                f"    step {step:4d}  P(win)={current_p:.4f}"
-                f"  |grad|={grad_cls.norm().item():.5f}"
-            )
+            if verbose:
+                print(
+                    f"    step {step:4d}  P(win)={current_p:.4f}"
+                    f"  |grad|={grad_cls.norm().item():.5f}"
+                )
             if current_p > convergence_threshold:
-                print(f"  [GA]  Converged at step {step}  P(win)={current_p:.4f}")
+                if verbose:
+                    print(f"  [GA]  Converged at step {step}  P(win)={current_p:.4f}")
                 break
 
     trajectory = np.array(trajectory)

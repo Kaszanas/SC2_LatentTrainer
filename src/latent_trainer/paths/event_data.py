@@ -235,11 +235,19 @@ class MatchupBank:
         Latent of the opponent each winner beat, ``[M, D]``.
     kde : KernelDensity
         Fitted to ``win``'s supervised dims.
+    target_p : float | None
+        Median P(win) of the winners against the opponents they beat: what
+        championship players reach here (set by :func:`prepare_anchor`).
+    bandwidth : float | None
+        Scott's-rule KDE bandwidth of the winners' supervised dims (set by
+        :func:`prepare_anchor`).
     """
 
     win: torch.Tensor
     loss: torch.Tensor
     kde: KernelDensity
+    target_p: float | None = None
+    bandwidth: float | None = None
 
 
 def matchup_banks(
@@ -423,6 +431,69 @@ class AnchorSetup:
         return bank if bank is not None and len(bank.win) >= self.min_bank else None
 
 
+@torch.no_grad()
+def winner_target(vae, bank: MatchupBank) -> None:
+    """
+    Set what a bank's winners reach: their median P(win) and a KDE bandwidth.
+
+    The P(win) of each winner is the outcome head on (winner, the opponent
+    they beat), so the target is opponent-aware like every other score. The
+    bandwidth follows Scott's rule on the winners' supervised dims.
+
+    Parameters
+    ----------
+    vae : suEventGuidedVAE
+        The model's VAE.
+    bank : MatchupBank
+        Bank to fill in place.
+    """
+    pairs = torch.stack([bank.win, bank.loss], dim=1).float()
+    p_win = torch.sigmoid(vae.cls(pairs)[..., 0])
+    bank.target_p = float(p_win.median())
+    sup = bank.win[:, : vae.supervised_dim].float()
+    n, d = sup.shape
+    bank.bandwidth = float(sup.std(dim=0).mean()) * n ** (-1.0 / (d + 4))
+
+
+def gradient_ascent_for(spec: MethodSpec, bank: MatchupBank) -> MethodSpec:
+    """
+    Fit a gradient-ascent spec to a bank when it asks for the winners' target.
+
+    With ``target: "winners"`` the ascent stops at the median P(win) of
+    championship players in this situation (checked every step, quietly)
+    instead of a fixed 0.95, and its density uses the bank's bandwidth.
+    Other specs are returned unchanged.
+
+    Parameters
+    ----------
+    spec : MethodSpec
+        Method to run.
+    bank : MatchupBank
+        Reference bank of the analysed player.
+
+    Returns
+    -------
+    MethodSpec
+        The spec to run for this player.
+    """
+    if spec.strategy != "gradient_ascent" or spec.params.get("target") != "winners":
+        return spec
+    params = {
+        **spec.params,
+        "convergence_threshold": bank.target_p,
+        "kde_bandwidth": bank.bandwidth,
+        "check_every": 1,
+        "verbose": False,
+    }
+    return MethodSpec(
+        name=spec.name,
+        display_name=spec.display_name,
+        strategy=spec.strategy,
+        params=params,
+        requires_flow_checkpoint=spec.requires_flow_checkpoint,
+    )
+
+
 def prepare_anchor(
     vae,
     train: EventSplit,
@@ -452,6 +523,8 @@ def prepare_anchor(
         The shared setup.
     """
     banks = matchup_banks(reference, vae.supervised_dim)
+    for bank in banks.values():
+        winner_target(vae, bank)
     loops = decode_grid(anchor_s)
     channels = list(vae.transform.output_names)
     values = values_at(
@@ -587,7 +660,7 @@ def analyse_player(
     results = []
     for spec in method_specs:
         result = run_method(
-            spec=spec,
+            spec=gradient_ascent_for(spec, bank),
             ctx=ctx,
             n_steps=n_steps,
             top_k=top_k,

@@ -776,6 +776,226 @@ def cmd_compare_moments(
     print(f"\nDone. Outputs in {output_dir}/")
 
 
+# tune-event
+@click.command("tune-event")
+@click.option(
+    "--results",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=OUTPUT_DIR / "hpo" / "event_v1" / "final_results.json",
+    show_default=True,
+    help="final_results.json of the event model; its served checkpoint is used.",
+)
+@click.option(
+    "--cache",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=DATA_DIR / "cached_dataset_events.pt",
+    show_default=True,
+)
+@click.option(
+    "--flow_checkpoint",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=None,
+    help="Championship flow; without it neural_flow is not tuned.",
+)
+@click.option(
+    "--methods",
+    type=str,
+    default="linear_centroid,linear_nearest,optimal_transport,gradient_ascent,neural_flow",
+    show_default=True,
+)
+@click.option("--n_moments", type=int, default=150, show_default=True)
+@click.option("--n_trials", type=int, default=30, show_default=True)
+@click.option("--penalty", type=float, default=2.0, show_default=True)
+@click.option("--n_steps", type=int, default=20, show_default=True)
+@click.option("--top_k", type=int, default=10, show_default=True)
+@click.option("--seed", type=int, default=7, show_default=True)
+@click.option(
+    "--reported_n",
+    type=int,
+    default=400,
+    show_default=True,
+    help="--n_samples of the reported compare-moments run (left out of tuning).",
+)
+@click.option(
+    "--reported_seed",
+    type=int,
+    default=42,
+    show_default=True,
+    help="--seed of the reported compare-moments run.",
+)
+@click.option(
+    "--output_dir",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Defaults to output/eval/<experiment>/tune_val/.",
+)
+def cmd_tune_event(
+    results: Path,
+    cache: Path,
+    flow_checkpoint: Path | None,
+    methods: str,
+    n_moments: int,
+    n_trials: int,
+    penalty: float,
+    n_steps: int,
+    top_k: int,
+    seed: int,
+    reported_n: int,
+    reported_seed: int,
+    output_dir: Path | None,
+) -> None:
+    """
+    Tune every path method on held-out moments with one plausibility-aware rule.
+
+    Validation only. Tuning moments are drawn from the moments eligible for
+    feedback after removing the reported sample of ``compare-moments``; the
+    objective is mean P(win) gain minus ``penalty`` times the mean drift away
+    from the nearest real winners. Writes ``best_configs.json`` for
+    ``--config``.
+
+    Parameters
+    ----------
+    results : Path
+        ``final_results.json`` of the event model.
+    cache : Path
+        ``events`` cache.
+    flow_checkpoint : Path | None
+        Championship flow checkpoint.
+    methods : str
+        Comma-separated methods to tune.
+    n_moments : int
+        Tuning moments.
+    n_trials : int
+        Optuna trials per method.
+    penalty : float
+        Weight of the drift in the objective.
+    n_steps : int
+        Waypoints per path.
+    top_k : int
+        Features per feedback table.
+    seed : int
+        Seed of the tuning draw and of the samplers.
+    reported_n : int
+        Size of the reported moment sample.
+    reported_seed : int
+        Seed of the reported moment sample.
+    output_dir : Path | None
+        Output directory.
+
+    Raises
+    ------
+    click.ClickException
+        If the moments or the exported latents are missing.
+    """
+    import time
+    from types import SimpleNamespace
+
+    from latent_trainer.analysis.eda.style import apply_style, save_figure
+    from latent_trainer.evaluation.predict import load_event_model
+    from latent_trainer.features.data_utils import load_event_cache
+    from latent_trainer.paths.compare.tune_event import (
+        plot_tradeoff,
+        tune_event_method,
+        tuning_moments,
+    )
+    from latent_trainer.paths.latents import TickLatents
+    from latent_trainer.paths.moment_paths import (
+        prepare_moment_buckets,
+        run_moment_buckets,
+    )
+
+    pl.seed_everything(seed)
+    info = json.loads(results.read_text())
+    served = int(info["served"]["seed"])
+    experiment_dir = OUTPUT_DIR / "eval" / results.parent.name
+    moments_path = experiment_dir / "moments_val" / "moments.parquet"
+    latents_stem = experiment_dir / "latents" / f"train_s{served}"
+    for path in (moments_path, latents_stem.with_suffix(".json")):
+        if not path.exists():
+            raise click.ClickException(
+                f"{path} missing; run moments and export-latents first."
+            )
+    output_dir = output_dir or experiment_dir / "tune_val"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    method_specs, flow_model = _with_flow(_parse_methods(methods), flow_checkpoint)
+
+    moments = tuning_moments(
+        pd.read_parquet(moments_path),
+        served,
+        n_moments,
+        seed,
+        reported_n,
+        reported_seed,
+    )
+    print(f"Tuning {[s.name for s in method_specs]} on {len(moments)} moments")
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = load_event_model(Path(info["served"]["checkpoint"]), device)
+    bundle = load_event_cache(cache)
+    buckets = prepare_moment_buckets(
+        model=model,
+        train=bundle.train,
+        val=bundle.val,
+        train_latents=TickLatents.load(latents_stem),
+        moments=moments,
+        device=device,
+    )
+
+    def evaluate(spec: MethodSpec) -> pd.DataFrame:
+        found, _, _ = run_moment_buckets(
+            model=model,
+            buckets=buckets,
+            method_specs=[spec],
+            n_steps=n_steps,
+            top_k=top_k,
+            flow_model=flow_model,
+        )
+        return _run_table(SimpleNamespace(results=found))
+
+    best: dict[str, dict] = {}
+    trials = []
+    started = time.time()
+    for spec in method_specs:
+        print(f"\n{spec.name}: {n_trials} trials ...")
+        params, table = tune_event_method(spec, evaluate, n_trials, penalty, seed)
+        best[spec.name] = params
+        trials.append(table)
+        top = table.loc[table["objective"].idxmax()]
+        print(
+            f"  best objective {top['objective']:.3f} (gain {top['gain']:.3f}, "
+            f"drift {top['drift']:.3f}); {params}"
+        )
+    all_trials = pd.concat(trials, ignore_index=True)
+    all_trials.to_csv(output_dir / "trials.csv", index=False)
+    save_config(best, output_dir / "best_configs.json")
+    moments.to_parquet(output_dir / "tuning_moments.parquet")
+    apply_style()
+    save_figure(
+        plot_tradeoff(all_trials, [s.name for s in method_specs]),
+        output_dir / "figures",
+        "tradeoff",
+    )
+    (output_dir / "run_info.json").write_text(
+        json.dumps(
+            {
+                "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "results": str(results),
+                "served_seed": served,
+                "flow_checkpoint": str(flow_checkpoint) if flow_checkpoint else None,
+                "methods": [s.name for s in method_specs],
+                "n_moments": len(moments),
+                "n_trials": n_trials,
+                "penalty": penalty,
+                "objective": "mean gain - penalty * mean max(0, knn_end - knn_start)",
+                "seed": seed,
+                "reported_sample": {"n": reported_n, "seed": reported_seed},
+                "seconds": round(time.time() - started, 1),
+            },
+            indent=2,
+        )
+    )
+    print(f"\nDone. Use --config {output_dir / 'best_configs.json'}")
+
+
 # compare-datasets
 @click.command("compare-datasets")
 @click.option(

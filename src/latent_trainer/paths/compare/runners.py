@@ -226,7 +226,8 @@ def _run_method_inner(
 
     match spec.strategy:
         case "linear":
-            k_opp = int(spec.params.get("k_opponents", 50))
+            # A small reference bank has fewer opponents than asked for:
+            k_opp = min(int(spec.params.get("k_opponents", 50)), len(loss_latents))
             # Opponent filtering in supervised subspace — free dims carry style/race
             # noise that is irrelevant to outcome-driven similarity matching.
             opp_dists = torch.cdist(
@@ -265,6 +266,8 @@ def _run_method_inner(
                 kde_bandwidth=float(p.get("kde_bandwidth", 0.5)),
                 n_waypoints=n_steps,
                 convergence_threshold=float(p.get("convergence_threshold", 0.95)),
+                check_every=int(p.get("check_every", 50)),
+                verbose=bool(p.get("verbose", True)),
             )
 
         case "optimal_transport":

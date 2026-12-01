@@ -17,6 +17,7 @@ analysed player is the one who lost ground, which can be the eventual winner.
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 from typing import Sequence
 
 import numpy as np
@@ -28,6 +29,8 @@ from latent_trainer.paths.adapter import GRID_STEP_S
 from latent_trainer.paths.compare.results import MethodSpec, PathRunResult
 from latent_trainer.paths.event_data import (
     MIN_BANK,
+    AnchorLatents,
+    AnchorSetup,
     ReferenceStates,
     analyse_player,
     encode_at_anchor,
@@ -140,22 +143,47 @@ def select_moments(
     return kept
 
 
-def analyse_moments(
+@dataclass
+class MomentBucket:
+    """
+    One anchor time's shared setup and its moments, reusable across runs.
+
+    Parameters
+    ----------
+    anchor_s : float
+        Anchor in game seconds.
+    setup : AnchorSetup
+        Banks, decode grid and scales of the anchor.
+    analysed : AnchorLatents
+        Validation games encoded cropped at the anchor.
+    moments : pd.DataFrame
+        The moments anchored here.
+    n_reference : int
+        Training games running at the anchor.
+    """
+
+    anchor_s: float
+    setup: AnchorSetup
+    analysed: AnchorLatents
+    moments: pd.DataFrame
+    n_reference: int
+
+
+def prepare_moment_buckets(
     *,
     model,
     train: EventSplit,
     val: EventSplit,
     train_latents: TickLatents,
     moments: pd.DataFrame,
-    method_specs: Sequence[MethodSpec],
-    n_steps: int,
-    top_k: int,
     device: torch.device,
     min_bank: int = MIN_BANK,
-    flow_model: LitOTFlowMatching | None = None,
-) -> tuple[list[PathRunResult], list[dict], dict[float, dict[str, str]]]:
+) -> list[MomentBucket]:
     """
-    Run every path method from each moment's anchor, one grid bucket at a time.
+    Build each anchor bucket's reference setup and encode its validation games.
+
+    Done once; :func:`run_moment_buckets` can then run any methods on the
+    buckets as often as needed (tuning runs many trials on the same moments).
 
     Parameters
     ----------
@@ -169,24 +197,15 @@ def analyse_moments(
         Exported training latents of the same model.
     moments : pd.DataFrame
         Output of :func:`select_moments`.
-    method_specs : Sequence[MethodSpec]
-        Methods to run.
-    n_steps : int
-        Waypoints per path.
-    top_k : int
-        Features per feedback table.
     device : torch.device
         Device of the model.
     min_bank : int
         Reference winners a matchup needs, by default ``MIN_BANK``.
-    flow_model : LitOTFlowMatching | None
-        Championship flow for ``neural_flow``, by default None.
 
     Returns
     -------
-    tuple[list[PathRunResult], list[dict], dict[float, dict[str, str]]]
-        Results (``sample_idx`` is the moment's), one record per analysed or
-        skipped moment, and the unranked channels per anchor.
+    list[MomentBucket]
+        One bucket per anchor time, in time order.
 
     Raises
     ------
@@ -196,24 +215,75 @@ def analyse_moments(
     vae = model.model
     if train_latents.supervised_dim != vae.supervised_dim:
         raise ValueError("exported latents do not match the model")
+    out = []
+    times = sorted(moments["anchor_s"].unique())
+    for count, anchor_s in enumerate(times, start=1):
+        anchor_s = float(anchor_s)
+        reference = ReferenceStates.from_export(train_latents, anchor_s, device)
+        setup = prepare_anchor(vae, train, reference, anchor_s, device)
+        setup.min_bank = min_bank
+        out.append(
+            MomentBucket(
+                anchor_s=anchor_s,
+                setup=setup,
+                analysed=encode_at_anchor(model, val, anchor_s, device),
+                moments=moments[moments["anchor_s"] == anchor_s],
+                n_reference=len(reference.labels),
+            )
+        )
+        print(
+            f"  [{count}/{len(times)}] {anchor_s / 60:.1f} min: "
+            f"{len(out[-1].moments)} moments, {len(reference.labels)} reference games"
+        )
+    return out
+
+
+def run_moment_buckets(
+    *,
+    model,
+    buckets: list[MomentBucket],
+    method_specs: Sequence[MethodSpec],
+    n_steps: int,
+    top_k: int,
+    flow_model: LitOTFlowMatching | None = None,
+) -> tuple[list[PathRunResult], list[dict], dict[float, dict[str, str]]]:
+    """
+    Run every path method from each prepared moment.
+
+    Parameters
+    ----------
+    model : LitEventGuidedVAE
+        Trained model in eval mode.
+    buckets : list[MomentBucket]
+        Output of :func:`prepare_moment_buckets`.
+    method_specs : Sequence[MethodSpec]
+        Methods to run.
+    n_steps : int
+        Waypoints per path.
+    top_k : int
+        Features per feedback table.
+    flow_model : LitOTFlowMatching | None
+        Championship flow for ``neural_flow``, by default None.
+
+    Returns
+    -------
+    tuple[list[PathRunResult], list[dict], dict[float, dict[str, str]]]
+        Results (``sample_idx`` is the moment's), one record per analysed or
+        skipped moment, and the unranked channels per anchor.
+    """
+    vae = model.model
     collate = event_collate(model)
     results: list[PathRunResult] = []
     records: list[dict] = []
     unranked: dict[float, dict[str, str]] = {}
-    buckets = sorted(moments["anchor_s"].unique())
-    for count, anchor_s in enumerate(buckets, start=1):
-        anchor_s = float(anchor_s)
-        group = moments[moments["anchor_s"] == anchor_s]
-        reference = ReferenceStates.from_export(train_latents, anchor_s, device)
-        setup = prepare_anchor(vae, train, reference, anchor_s, device)
-        setup.min_bank = min_bank
+    for bucket in buckets:
+        setup, analysed, anchor_s = bucket.setup, bucket.analysed, bucket.anchor_s
         unranked[anchor_s] = setup.unranked
-        analysed = encode_at_anchor(model, val, anchor_s, device)
         row_of = {
             int(replay): row
             for row, replay in enumerate(analysed.dataset.replay_indices.tolist())
         }
-        for moment in group.itertuples():
+        for moment in bucket.moments.itertuples():
             record = {"sample_idx": int(moment.sample_idx), "anchor_s": anchor_s}
             record |= {column: getattr(moment, column) for column in MOMENT_COLUMNS}
             row = row_of.get(int(moment.game))
@@ -245,11 +315,76 @@ def analyse_moments(
                     "opponent_race": int(analysed.race[row, 1 - player]),
                 }
             )
-        print(
-            f"  [{count}/{len(buckets)}] {anchor_s / 60:.1f} min: "
-            f"{len(group)} moments, {len(reference.labels)} reference games"
-        )
     return results, records, unranked
+
+
+def analyse_moments(
+    *,
+    model,
+    train: EventSplit,
+    val: EventSplit,
+    train_latents: TickLatents,
+    moments: pd.DataFrame,
+    method_specs: Sequence[MethodSpec],
+    n_steps: int,
+    top_k: int,
+    device: torch.device,
+    min_bank: int = MIN_BANK,
+    flow_model: LitOTFlowMatching | None = None,
+) -> tuple[list[PathRunResult], list[dict], dict[float, dict[str, str]]]:
+    """
+    Run every path method from each moment's anchor, one grid bucket at a time.
+
+    :func:`prepare_moment_buckets` then :func:`run_moment_buckets`.
+
+    Parameters
+    ----------
+    model : LitEventGuidedVAE
+        Trained model in eval mode on ``device``.
+    train : EventSplit
+        Training split (raw stats of the reference games).
+    val : EventSplit
+        Validation split (the analysed games).
+    train_latents : TickLatents
+        Exported training latents of the same model.
+    moments : pd.DataFrame
+        Output of :func:`select_moments`.
+    method_specs : Sequence[MethodSpec]
+        Methods to run.
+    n_steps : int
+        Waypoints per path.
+    top_k : int
+        Features per feedback table.
+    device : torch.device
+        Device of the model.
+    min_bank : int
+        Reference winners a matchup needs, by default ``MIN_BANK``.
+    flow_model : LitOTFlowMatching | None
+        Championship flow for ``neural_flow``, by default None.
+
+    Returns
+    -------
+    tuple[list[PathRunResult], list[dict], dict[float, dict[str, str]]]
+        Results (``sample_idx`` is the moment's), one record per analysed or
+        skipped moment, and the unranked channels per anchor.
+    """
+    buckets = prepare_moment_buckets(
+        model=model,
+        train=train,
+        val=val,
+        train_latents=train_latents,
+        moments=moments,
+        device=device,
+        min_bank=min_bank,
+    )
+    return run_moment_buckets(
+        model=model,
+        buckets=buckets,
+        method_specs=method_specs,
+        n_steps=n_steps,
+        top_k=top_k,
+        flow_model=flow_model,
+    )
 
 
 def moment_breakdown(runs: pd.DataFrame, records: pd.DataFrame) -> pd.DataFrame:
