@@ -1650,5 +1650,402 @@ def moment_pricing(results: Path, cache: Path) -> None:
     click.echo(f"Done. Outputs in {out_dir}/")
 
 
+@cli.command("advice-outcome")
+@click.option(
+    "--results",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    required=True,
+    help="final_results.json of the experiment.",
+)
+@click.option(
+    "--cache",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=DATA_DIR / "cached_dataset_events.pt",
+    show_default=True,
+)
+@click.option(
+    "--anchors",
+    default="300,600",
+    show_default=True,
+    help="Fixed anchors in seconds (every validation player-state).",
+)
+@click.option(
+    "--n_games",
+    type=int,
+    default=5000,
+    show_default=True,
+    help="Most validation games per fixed anchor (both players each; default all).",
+)
+@click.option("--window_s", type=float, default=120.0, show_default=True)
+@click.option("--k", type=int, default=100, show_default=True)
+@click.option("--n_boot", type=int, default=500, show_default=True)
+@click.option("--seed", type=int, default=42, show_default=True)
+@click.option(
+    "--strategy_run",
+    default="moments_end_tuned",
+    show_default=True,
+    help="paths_val run whose report.pkl holds the moment paths.",
+)
+@click.option(
+    "--channels",
+    type=click.Choice(["all", "controllable"]),
+    default="all",
+    show_default=True,
+    help="'controllable' drops kill and loss totals (fight results).",
+)
+@click.option(
+    "--moments",
+    "moment_set",
+    type=click.Choice(["drawn", "all"]),
+    default="drawn",
+    show_default=True,
+    help=(
+        "'drawn': the moments of moment-causes (the strategies' draw); 'all': "
+        "every eligible validation moment except the tuning moments."
+    ),
+)
+def advice_outcome(
+    results: Path,
+    cache: Path,
+    anchors: str,
+    n_games: int,
+    window_s: float,
+    k: int,
+    n_boot: int,
+    seed: int,
+    strategy_run: str,
+    channels: str,
+    moment_set: str,
+) -> None:
+    """
+    Test whether advice predicts real wins (V1; validation only).
+
+    The player's actual change over the window after an anchor is aligned
+    with each advice source; the real game result is regressed on the
+    calibrated starting chance plus that alignment. Anchors: fixed times
+    (sources A and B) and the moments of ``moment-causes`` (A, B and the
+    strategies of ``--strategy_run``).
+
+    Parameters
+    ----------
+    results : Path
+        ``final_results.json`` of the experiment.
+    cache : Path
+        Events cache the models were trained on.
+    anchors : str
+        Comma-separated fixed anchors in seconds.
+    n_games : int
+        Validation games per fixed anchor.
+    window_s : float
+        Window after the anchor, in seconds.
+    k : int
+        Matched neighbours of source B.
+    n_boot : int
+        Bootstrap resamples of games.
+    seed : int
+        Seed of the draws.
+    strategy_run : str
+        Folder under ``paths_val`` with the moment paths.
+    channels : str
+        ``all`` advice channels, or ``controllable`` ones only.
+    moment_set : str
+        ``drawn`` moments, or ``all`` eligible ones (tuning moments excluded);
+        the strategies only exist for the drawn ones.
+
+    Raises
+    ------
+    click.ClickException
+        If an input is missing.
+    """
+    import pickle
+
+    import numpy as np
+
+    from latent_trainer.analysis.eda import style
+    from latent_trainer.evaluation.advice_outcome import (
+        advise_states,
+        alignment,
+        build_population,
+        compare_sources,
+        decode_next,
+        evaluate_source,
+        is_controllable,
+        plot_coefficients,
+        running_rows,
+        shuffled_partner,
+        tercile_table,
+    )
+    from latent_trainer.paths.adapter import is_advice_channel
+    from latent_trainer.paths.latents import TickLatents
+    from latent_trainer.paths.neighbours import StateCache
+
+    info = json.loads(results.read_text())
+    served = int(info["served"]["seed"])
+    experiment_dir = OUTPUT_DIR / "eval" / results.parent.name
+    stems = {
+        split: experiment_dir / "latents" / f"{split}_s{served}"
+        for split in ("train", "val")
+    }
+    temperature_path = experiment_dir / "calibration_val" / "temperature.json"
+    moments_path = experiment_dir / "moment_causes_val" / "moments.parquet"
+    run_dir = experiment_dir / "paths_val" / strategy_run
+    needed = [temperature_path, moments_path, run_dir / "report.pkl"]
+    needed += [run_dir / "samples.csv"]
+    needed += [stem.with_suffix(".json") for stem in stems.values()]
+    for path in needed:
+        if not path.exists():
+            raise click.ClickException(f"{path} missing.")
+    temperature = float(json.loads(temperature_path.read_text())["temperature"])
+    rng = np.random.default_rng(seed)
+
+    click.echo("Loading latents, cache and model ...")
+    train, val = TickLatents.load(stems["train"]), TickLatents.load(stems["val"])
+    train_cache, val_cache = StateCache(train), StateCache(val)
+    bundle = load_event_cache(cache)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = load_event_model(info["served"]["checkpoint"], device)
+    vae = cast(suEventGuidedVAE, model.model)
+    kept = list(vae.transform.output_names)
+    names = [name for name in kept if is_advice_channel(name)]
+    if channels == "controllable":
+        names = [name for name in names if is_controllable(name)]
+    raw_index = {name: i for i, name in enumerate(bundle.stat_channel_names)}
+    channel_set = channels
+    channels = np.array([raw_index[name] for name in names])
+    kept_index = np.array([kept.index(name) for name in names])
+
+    # States: fixed anchors (sampled games, both players) and the moments:
+    frames = []
+    for anchor_s in (float(a) for a in anchors.split(",")):
+        rows, games = running_rows(val_cache, anchor_s, window_s)
+        pick = rng.choice(len(rows), min(n_games, len(rows)), replace=False)
+        for side in (0, 1):
+            frames.append(
+                pd.DataFrame(
+                    {
+                        "anchor_set": f"{anchor_s / 60:g} min",
+                        "sample_idx": -1,
+                        "anchor_s": anchor_s,
+                        "row": rows[pick],
+                        "game": games[pick],
+                        "player": side,
+                    }
+                )
+            )
+    moments = pd.read_parquet(moments_path).assign(
+        drawn_idx=lambda frame: frame["sample_idx"]
+    )
+    if moment_set == "all":
+        from latent_trainer.paths.compare.tune_event import MOMENT_KEY
+        from latent_trainer.paths.moment_paths import select_moments
+
+        key = list(MOMENT_KEY)
+        every = pd.read_parquet(experiment_dir / "moments_val" / "moments.parquet")
+        eligible = select_moments(every, served, 0, 0, anchor="end")
+        tuning_path = experiment_dir / "tune_val" / "tuning_moments.parquet"
+        if tuning_path.exists():
+            tuning = pd.read_parquet(tuning_path)[key]
+            eligible = eligible.merge(tuning, on=key, how="left", indicator=True)
+            eligible = eligible[eligible["_merge"] == "left_only"]
+            eligible = eligible.drop(columns="_merge")
+        moments = eligible.merge(
+            moments[[*key, "drawn_idx"]], on=key, how="left"
+        ).fillna({"drawn_idx": -1})
+        click.echo(
+            f"All moments: {len(moments)} eligible after removing tuning ones, "
+            f"{int((moments['drawn_idx'] >= 0).sum())} of them drawn"
+        )
+    kept_moments = []
+    for moment in moments.itertuples():
+        rows, games = running_rows(val_cache, float(moment.anchor_s), window_s)
+        at = np.flatnonzero(games == moment.game)
+        if len(at):
+            kept_moments.append(
+                {
+                    "anchor_set": "moments",
+                    "sample_idx": int(moment.drawn_idx),
+                    "start_s": float(moment.start_s),
+                    "anchor_s": float(moment.anchor_s),
+                    "row": int(rows[at[0]]),
+                    "game": int(moment.game),
+                    "player": int(moment.player),
+                }
+            )
+    frames.append(pd.DataFrame(kept_moments))
+    states = pd.concat(frames, ignore_index=True)
+    meta = val.meta
+    label = meta["label"].to_numpy()[states["row"]]
+    sign = np.where(states["player"] == 0, 1.0, -1.0)
+    states["won"] = label == 1 - states["player"].to_numpy()
+    states["logit_p"] = sign * meta["logit"].to_numpy()[states["row"]] / temperature
+    click.echo(
+        f"States: {states['anchor_set'].value_counts().to_dict()} "
+        f"({len(moments) - len(kept_moments)} moments end within the window)"
+    )
+
+    populations: dict[float, object] = {}
+
+    def population_at(anchor_s: float):
+        if anchor_s not in populations:
+            populations[anchor_s] = build_population(
+                train, train_cache, bundle.train, anchor_s, window_s, channels
+            )
+        return populations[anchor_s]
+
+    started = time.time()
+    states, arrays = advise_states(
+        states, val, bundle.val, population_at, channels, window_s, k=k
+    )
+    click.echo(
+        f"Advice A/B for {len(states)} states over {len(populations)} anchors "
+        f"in {time.time() - started:.0f} s"
+    )
+
+    # Strategies at moments: the decoded path end minus start at the next tick.
+    report = pickle.loads((run_dir / "report.pkl").read_bytes())
+    # Strategy results attach by moment (game, player, start), any draw:
+    samples = pd.read_csv(run_dir / "samples.csv").set_index("sample_idx")
+    race_of = samples["race"]
+    moment_rows = states[states["anchor_set"] == "moments"]
+    at_key = {
+        (int(g), int(p), round(float(t), 3)): i
+        for i, g, p, t in zip(
+            moment_rows.index,
+            moment_rows["game"],
+            moment_rows["player"],
+            moment_rows["start_s"],
+        )
+    }
+    position = {
+        int(idx): at_key[key]
+        for idx, key in zip(
+            samples.index,
+            zip(
+                samples["game"].astype(int),
+                samples["player"].astype(int),
+                samples["start_s"].astype(float).round(3),
+            ),
+        )
+        if key in at_key
+    }
+    methods = list(dict.fromkeys(r.method_name for r in report.results))
+    for method in methods:
+        arrays[method] = np.full_like(arrays["A"], np.nan)
+    for result in report.results:
+        i = position.get(int(result.sample_idx))
+        if i is None or result.error is not None:
+            continue
+        decoded = decode_next(
+            vae,
+            np.stack([result.path_z[0], result.path_z[-1]]),
+            float(states.at[i, "anchor_s"]),
+            int(race_of[int(result.sample_idx)]),
+        )
+        arrays[result.method_name][i] = (decoded[1] - decoded[0])[kept_index]
+
+    # Shuffle partners share the anchor set, the window-long time bucket and the matchup:
+    group = (
+        states["anchor_set"]
+        + "|"
+        + (states["anchor_s"] // window_s).astype(int).astype(str)
+        + "|"
+        + states["race"].astype(str)
+        + "|"
+        + states["opponent"].astype(str)
+    ).to_numpy()
+    games_all = states["game"].to_numpy()
+    sources = ["A", "B", *methods]
+    for source in sources:
+        advice = arrays[source]
+        # Partners come from rows where this source gave advice:
+        has = np.flatnonzero(np.isfinite(advice).any(axis=1))
+        partner = np.full(len(states), -1)
+        found = shuffled_partner(group[has], games_all[has], rng)
+        partner[has[found >= 0]] = has[found[found >= 0]]
+        states[f"align_{source}"] = [
+            alignment(arrays["observed"][i], advice[i], arrays["scale"][i])
+            for i in range(len(states))
+        ]
+        states[f"null_{source}"] = [
+            alignment(arrays["observed"][i], advice[j], arrays["scale"][i])
+            if j >= 0
+            else np.nan
+            for i, j in enumerate(partner)
+        ]
+
+    click.echo("Scoring against real outcomes ...")
+    rows_out, comparisons, terciles = [], [], []
+    for anchor_set, part in states.groupby("anchor_set", sort=False):
+        for source in sources:
+            if part[f"align_{source}"].notna().sum() < 50:
+                continue
+            # A is the same for everyone in a cell, so its shuffle is itself:
+            null = None if source == "A" else f"null_{source}"
+            rows_out.append(
+                {"anchor_set": anchor_set, "source": source}
+                | evaluate_source(part, f"align_{source}", null, rng, n_boot)
+            )
+            terciles.append(
+                tercile_table(part, f"align_{source}").assign(
+                    anchor_set=anchor_set, source=source
+                )
+            )
+            if source != "A":
+                comparisons.append(
+                    {"anchor_set": anchor_set, "first": source, "second": "A"}
+                    | compare_sources(part, f"align_{source}", "align_A", rng, n_boot)
+                )
+
+    suffix = "" if channel_set == "all" else f"_{channel_set}"
+    suffix += "" if moment_set == "drawn" else "_allmoments"
+    out_dir = experiment_dir / f"advice_outcome_val{suffix}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    summary = pd.DataFrame(rows_out)
+    summary.to_csv(out_dir / "summary.csv", index=False)
+    pd.DataFrame(comparisons).to_csv(out_dir / "vs_population.csv", index=False)
+    pd.concat(terciles).to_csv(out_dir / "terciles.csv", index=False)
+    states.to_parquet(out_dir / "states.parquet")
+    style.apply_style()
+    style.save_figure(plot_coefficients(summary), out_dir / "figures", "coefficients")
+    (out_dir / "run_info.json").write_text(
+        json.dumps(
+            {
+                "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "results": str(results),
+                "strategy_run": strategy_run,
+                "channel_set": channel_set,
+                "moment_set": moment_set,
+                "anchors": anchors,
+                "n_games": n_games,
+                "window_s": window_s,
+                "k": k,
+                "n_boot": n_boot,
+                "seed": seed,
+                "temperature": temperature,
+                "channels": names,
+                "seconds": round(time.time() - started, 1),
+            },
+            indent=2,
+        )
+    )
+    with pd.option_context("display.width", 220, "display.max_columns", 30):
+        click.echo("\nAlignment coefficient (log-odds per unit, adjusted for P at t):")
+        columns = [
+            "anchor_set",
+            "source",
+            "n",
+            "mean_alignment",
+            "coef",
+            "coef_low",
+            "coef_high",
+            "coef_minus_shuffled_low",
+            "delta_auc",
+        ]
+        click.echo(summary[[c for c in columns if c in summary]].round(3).to_string())
+        click.echo("\nSource minus A (coefficient difference, 95% interval):")
+        click.echo(pd.DataFrame(comparisons).round(3).to_string())
+    click.echo(f"Done. Outputs in {out_dir}/")
+
+
 if __name__ == "__main__":
     cli()
