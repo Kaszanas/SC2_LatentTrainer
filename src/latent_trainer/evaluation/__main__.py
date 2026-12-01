@@ -1521,5 +1521,134 @@ def moment_causes(
     click.echo(f"\nDone. Outputs in {out_dir}/")
 
 
+@cli.command("moment-pricing")
+@click.option(
+    "--results",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    required=True,
+    help="final_results.json of the experiment.",
+)
+@click.option(
+    "--cache",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=DATA_DIR / "cached_dataset_events.pt",
+    show_default=True,
+)
+def moment_pricing(results: Path, cache: Path) -> None:
+    """
+    Price the held-on players' alternative at each answered moment (val only).
+
+    Reads Part C (``moment-neighbours``) and Part A (``moment-causes``); both
+    must come from the same moment draw.
+
+    Parameters
+    ----------
+    results : Path
+        ``final_results.json`` of the experiment.
+    cache : Path
+        Events cache the models were trained on.
+
+    Raises
+    ------
+    click.ClickException
+        If Part A or Part C is missing.
+    """
+    from latent_trainer.evaluation.moment_causes import _loop, crop_item
+    from latent_trainer.evaluation.moment_pricing import price_moment
+    from latent_trainer.paths.event_data import event_collate
+
+    info = json.loads(results.read_text())
+    experiment_dir = OUTPUT_DIR / "eval" / results.parent.name
+    c_dir = experiment_dir / "neighbours_val"
+    a_table = experiment_dir / "moment_causes_val" / "tables" / "per_moment.csv"
+    for path in (c_dir / "per_moment.csv", c_dir / "items.parquet", a_table):
+        if not path.exists():
+            raise click.ClickException(f"{path} missing; run Parts A and C first.")
+    c_moments = pd.read_csv(c_dir / "per_moment.csv")
+    c_moments = c_moments[~c_moments["abstain"]]
+    items = pd.read_parquet(c_dir / "items.parquet")
+    stat_items = items[items["kind"] == "stat"]
+    a_top = pd.read_csv(a_table).set_index("sample_idx")["top_own_channel"]
+
+    bundle = load_event_cache(cache)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = load_event_model(info["served"]["checkpoint"], device)
+    vae = cast(suEventGuidedVAE, model.model)
+    data_config = model.hparams["data_config"]
+    games = EventSequenceDataset(
+        bundle.val,
+        slice_ticks=data_config["slice_ticks"],
+        drop_tail_frac=data_config["drop_tail_frac"],
+        crop=None,
+    )
+    collate = event_collate(model)
+    channel_index = {name: i for i, name in enumerate(bundle.stat_channel_names)}
+
+    rows = []
+    started = time.time()
+    for count, moment in enumerate(c_moments.itertuples(), start=1):
+        top_c = [
+            entry.split(":", 1)[1]
+            for entry in str(moment.top_items).split("|")
+            if entry.startswith("stat:")
+        ]
+        a_channel = a_top.get(moment.sample_idx)
+        rows.append(
+            price_moment(
+                vae,
+                crop_item(games[int(moment.game)], _loop(moment.end_s)),
+                moment,
+                stat_items[stat_items["sample_idx"] == moment.sample_idx],
+                a_channel if isinstance(a_channel, str) else None,
+                channel_index,
+                collate,
+                device,
+                top_c,
+            )
+            | {"a_c_agree": a_channel in top_c}
+        )
+        if count % 50 == 0 or count == len(c_moments):
+            click.echo(f"  [{count}/{len(c_moments)}] {time.time() - started:.0f} s")
+
+    out_dir = experiment_dir / "moment_pricing_val"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    table = pd.DataFrame(rows)
+    table.to_csv(out_dir / "per_moment.csv", index=False)
+    variants = [
+        v for v in ("c_top1", "c_top3", "a_top", "c_top1_dropped") if v in table
+    ]
+    summary = table[variants].describe(percentiles=[0.25, 0.5, 0.75]).T
+    summary["share_at_least_25pct"] = [(table[v] >= 0.25).mean() for v in variants]
+    summary.to_csv(out_dir / "summary.csv")
+    by_agreement = table.groupby("a_c_agree")[variants].median()
+    by_agreement.to_csv(out_dir / "by_agreement.csv")
+    (out_dir / "run_info.json").write_text(
+        json.dumps(
+            {
+                "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "results": str(results),
+                "moments": len(table),
+                "reference": "player's own change ramped over the window",
+                "seconds": round(time.time() - started, 1),
+            },
+            indent=2,
+        )
+    )
+    with pd.option_context("display.width", 200):
+        click.echo("\nRecovered share of the drop (1 = drop removed):")
+        click.echo(
+            summary[["count", "25%", "50%", "75%", "share_at_least_25pct"]]
+            .round(3)
+            .to_string()
+        )
+        click.echo("\nMedian recovered share, by whether A's cause is in C's top 3:")
+        click.echo(by_agreement.round(3).to_string())
+    click.echo(
+        f"\nMedian drop {table['drop'].median():.3f}, with own ramp "
+        f"{table['drop_own_ramp'].median():.3f} (logit, player frame)."
+    )
+    click.echo(f"Done. Outputs in {out_dir}/")
+
+
 if __name__ == "__main__":
     cli()
