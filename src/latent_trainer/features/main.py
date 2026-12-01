@@ -14,7 +14,10 @@ from latent_trainer.features.preprocess_dataset import (
     preprocess_dataset,
     preprocess_dataset_test_only,
 )
-from latent_trainer.features.preprocess_events import preprocess_event_dataset
+from latent_trainer.features.preprocess_events import (
+    preprocess_event_dataset,
+    preprocess_event_dataset_test_only,
+)
 from latent_trainer.features.rich_transform import ALL_FEATURE_BLOCKS, rich_transform
 from latent_trainer.settings import DATA_DIR, LOGGING_FORMAT, SEED
 
@@ -89,8 +92,27 @@ from latent_trainer.settings import DATA_DIR, LOGGING_FORMAT, SEED
         "Extract a test-only dataset. Pools all split indices, samples n_samples from "
         "the full pool, and stores everything in test_features/test_labels with empty "
         "train/val. Output: cached_dataset_<transform>_test_<n>.pt. "
-        "Use this for path-charting evaluation on an independent dataset."
+        "Use this for path-charting evaluation on an independent dataset. "
+        "With '--transform events': every replay is kept, on --reference_cache's "
+        "unit vocabulary; output cached_dataset_events_<source stem>.pt."
     ),
+)
+@click.option(
+    "--reference_cache",
+    type=click.Path(dir_okay=False, path_type=Path, resolve_path=True),
+    default=(DATA_DIR / "cached_dataset_events.pt").resolve(),
+    show_default=True,
+    help=(
+        "With '--transform events --test_only': the events cache the model was "
+        "trained on; its unit vocabulary is reused and its replays are excluded."
+    ),
+)
+@click.option(
+    "--shard_size",
+    type=int,
+    default=10_000,
+    show_default=True,
+    help="With '--transform events --test_only': drawn replays per cache shard.",
 )
 @click.option(
     "--feature_blocks",
@@ -112,6 +134,8 @@ def main(
     splits_path: Path,
     create_splits: bool,
     test_only: bool,
+    reference_cache: Path,
+    shard_size: int,
     feature_blocks: str | None,
 ) -> None:
     """
@@ -135,7 +159,12 @@ def main(
     create_splits : bool
         Create the split manifest from the replays this run keeps.
     test_only : bool
-        Build a test-only cache from all replays (not for ``events``).
+        Build a test-only cache from all replays.
+    reference_cache : Path
+        Training ``events`` cache whose vocabulary a test-only ``events``
+        cache reuses.
+    shard_size : int
+        Drawn replays per test-only ``events`` cache shard.
     feature_blocks : str | None
         Comma-separated subset of ``rich`` feature blocks; None keeps all.
 
@@ -172,12 +201,25 @@ def main(
     # The event transform is ragged (a variable number of stat ticks and events
     # per player), so it cannot go through the dense `torch.stack` assembly the
     # other three transforms share. It has its own entrypoint and its own cache
-    # layout; --test_only and --feature_blocks do not apply to it.
+    # layout; --feature_blocks does not apply to it.
     if transform is event_transform:
         if test_only:
-            raise click.BadParameter(
-                "--test_only is not supported for '--transform events'."
+            if create_splits:
+                raise click.BadParameter(
+                    "--create_splits does not apply to an events --test_only cache."
+                )
+            if not reference_cache.exists():
+                raise click.BadParameter(f"{reference_cache} does not exist.")
+            preprocess_event_dataset_test_only(
+                single_json_dataset_path=single_json_dataset_path,
+                reference_cache=reference_cache,
+                output_directory=DATA_DIR,
+                n_workers=n_workers,
+                n_samples=n_samples,
+                seed=seed,
+                shard_size=shard_size,
             )
+            return
         preprocess_event_dataset(
             output_directory=DATA_DIR,
             single_json_dataset_path=single_json_dataset_path,
