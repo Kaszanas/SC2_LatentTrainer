@@ -40,6 +40,8 @@ from latent_trainer.paths.compare.results import (
     PathRunResult,
 )
 from latent_trainer.paths.compare.runners import run_method
+from latent_trainer.paths.flow import ConditionedFlow, LitOTFlowMatching
+from latent_trainer.paths.flow_event import matchup_id
 from latent_trainer.paths.latents import TickLatents, at_cutoff
 
 # Winners needed in a matchup before its losers are analysed (the linear
@@ -508,6 +510,7 @@ def analyse_player(
     top_k: int,
     collate: Callable[[list[dict]], dict],
     report_first_failure: bool = False,
+    flow_model: LitOTFlowMatching | None = None,
 ) -> tuple[list[PathRunResult], MatchupBank]:
     """
     Run every path method from one player's state at the anchor.
@@ -536,6 +539,9 @@ def analyse_player(
         Output of :func:`event_collate`.
     report_first_failure : bool
         Print a method's error, by default False.
+    flow_model : LitOTFlowMatching | None
+        Flow for ``neural_flow``; a conditioned (championship) flow is bound
+        to the anchor's game time and the player's matchup, by default None.
 
     Returns
     -------
@@ -569,6 +575,15 @@ def analyse_player(
         opponent_z=analysed.mu[row, 1 - player],
         model=path_model,
     )
+    flow: LitOTFlowMatching | ConditionedFlow | None = flow_model
+    if flow_model is not None and flow_model.conditional:
+        flow = ConditionedFlow(
+            flow_model,
+            minutes=setup.anchor_s / 60.0,
+            matchup=matchup_id(
+                int(analysed.race[row, player]), int(analysed.race[row, 1 - player])
+            ),
+        )
     results = []
     for spec in method_specs:
         result = run_method(
@@ -576,7 +591,7 @@ def analyse_player(
             ctx=ctx,
             n_steps=n_steps,
             top_k=top_k,
-            flow_model=None,
+            flow_model=flow,
             win_latents=bank.win,
             loss_latents=bank.loss,
             all_latents=bank.win,
@@ -625,6 +640,7 @@ def run_event_comparison(
     top_k: int,
     seed: int,
     device: torch.device,
+    flow_model: LitOTFlowMatching | None = None,
 ) -> tuple[ComparisonReport, list[dict], dict[str, str]]:
     """
     Run the paper's path methods on validation losers at one anchor time.
@@ -638,7 +654,7 @@ def run_event_comparison(
     anchor_s : float
         Anchor in game seconds.
     method_specs : Sequence[MethodSpec]
-        Methods to run (``neural_flow`` is not supported).
+        Methods to run (``neural_flow`` needs ``flow_model``).
     n_samples : int
         Losers to analyse; 0 uses all eligible.
     n_steps : int
@@ -649,6 +665,8 @@ def run_event_comparison(
         Seed of the sample selection.
     device : torch.device
         Device for the model.
+    flow_model : LitOTFlowMatching | None
+        Championship flow for ``neural_flow``, by default None.
 
     Returns
     -------
@@ -660,10 +678,10 @@ def run_event_comparison(
     Raises
     ------
     ValueError
-        If a method needs a flow model.
+        If a method needs a flow model and none is given.
     """
-    if any(spec.requires_flow_checkpoint for spec in method_specs):
-        raise ValueError("neural_flow is not available for the event model yet")
+    if flow_model is None and any(s.requires_flow_checkpoint for s in method_specs):
+        raise ValueError("neural_flow needs a flow model (--flow_checkpoint)")
 
     model = load_event_model(checkpoint, device)
     vae = model.model
@@ -715,6 +733,7 @@ def run_event_comparison(
             top_k=top_k,
             collate=collate,
             report_first_failure=count == 1,
+            flow_model=flow_model,
         )
         results.extend(found)
         records.append(

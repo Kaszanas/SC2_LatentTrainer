@@ -435,3 +435,161 @@ def cmd_atlas(
     click.echo("\nValidation AUC by view (probes fitted on train):")
     click.echo(shown[columns].round(3).to_string(index=False))
     click.echo(f"\nDone. Outputs in {output_dir}/")
+
+
+# train-flow-event
+@click.command("train-flow-event")
+@click.option(
+    "--results",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=DEFAULT_RESULTS,
+    show_default=True,
+    help="final_results.json of the event model.",
+)
+@click.option("--seed", type=int, default=None, help="Model seed; default served.")
+@click.option("--epochs", type=int, default=60, show_default=True)
+@click.option("--batch_size", type=int, default=256, show_default=True)
+@click.option("--hidden_dim", type=int, default=256, show_default=True)
+@click.option("--learning_rate", type=float, default=1e-3, show_default=True)
+@click.option("--patience", type=int, default=8, show_default=True)
+@click.option("--random_state", type=int, default=42, show_default=True)
+@click.option(
+    "--output_dir",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Defaults to output/checkpoints/<experiment>_flow/s<seed>/.",
+)
+@click.option(
+    "--check_only",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=None,
+    help="Skip training; re-run the transport check of this flow checkpoint.",
+)
+def cmd_train_flow_event(
+    results: Path,
+    seed: int | None,
+    epochs: int,
+    batch_size: int,
+    hidden_dim: int,
+    learning_rate: float,
+    patience: int,
+    random_state: int,
+    output_dir: Path | None,
+    check_only: Path | None,
+) -> None:
+    """
+    Train the championship flow on the exported latents, then check its transport.
+
+    Training states come from the training export; the validation export is
+    used for early stopping and for the transport check (validation losers
+    sent toward validation winners of the same time and matchup).
+
+    Parameters
+    ----------
+    results : Path
+        ``final_results.json`` of the event model.
+    seed : int | None
+        Model seed; None is the served seed.
+    epochs : int
+        Most epochs.
+    batch_size : int
+        Losers per batch (one time and matchup bucket each).
+    hidden_dim : int
+        Width of the velocity network.
+    learning_rate : float
+        Adam learning rate.
+    patience : int
+        Early-stopping patience.
+    random_state : int
+        Seed of the batches and the weights.
+    output_dir : Path | None
+        Checkpoint directory.
+    check_only : Path | None
+        A trained flow checkpoint whose transport check is re-run (its
+        directory's ``run_info.json`` keeps the training settings).
+
+    Raises
+    ------
+    click.ClickException
+        If the latents were not exported.
+    """
+    from latent_trainer.paths.flow import LitOTFlowMatching
+    from latent_trainer.paths.flow_event import (
+        championship_states,
+        train_championship_flow,
+        transport_quality,
+    )
+    from latent_trainer.paths.latents import TickLatents
+    from latent_trainer.settings import CHECKPOINTS_DIR
+
+    seed, _ = _checkpoint(results, seed)
+    stems = {
+        split: _latents_dir(results) / f"{split}_s{seed}" for split in ("train", "val")
+    }
+    for stem in stems.values():
+        if not stem.with_suffix(".json").exists():
+            raise click.ClickException(f"{stem}.npz missing; run export-latents first.")
+    experiment = results.parent.name
+    if check_only is not None:
+        output_dir = output_dir or check_only.parent
+    output_dir = output_dir or CHECKPOINTS_DIR / f"{experiment}_flow" / f"s{seed}"
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    click.echo("Loading latents ...")
+    val = TickLatents.load(stems["val"])
+    started = time.time()
+    info_path = output_dir / "run_info.json"
+    if check_only is None:
+        flow, best = train_championship_flow(
+            TickLatents.load(stems["train"]),
+            val,
+            output_dir,
+            batch_size=batch_size,
+            epochs=epochs,
+            hidden_dim=hidden_dim,
+            learning_rate=learning_rate,
+            patience=patience,
+            seed=random_state,
+        )
+        click.echo(f"Best checkpoint: {best}")
+        info = {
+            "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "results": str(results),
+            "seed": seed,
+            "latents": {split: str(stem) for split, stem in stems.items()},
+            "checkpoint": str(best),
+            "epochs": epochs,
+            "batch_size": batch_size,
+            "hidden_dim": hidden_dim,
+            "learning_rate": learning_rate,
+            "random_state": random_state,
+            "seconds": round(time.time() - started, 1),
+        }
+    else:
+        flow, best = LitOTFlowMatching.load_from_checkpoint(check_only), check_only
+        info = json.loads(info_path.read_text()) if info_path.exists() else {}
+        info["checked"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+
+    click.echo("Checking the transport on validation buckets ...")
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    quality = transport_quality(flow.to(device), championship_states(val))
+    quality.to_csv(output_dir / "transport_quality.csv", index=False)
+    weights = quality["n"] / quality["n"].sum()
+    summary = {
+        column: float((quality[column] * weights).sum())
+        for column in quality.columns
+        if column.startswith(("mmd_", "nearest_"))
+    }
+    info |= {
+        "transport_weighted": summary,
+        "mmd_estimator": "unbiased",
+        "n_buckets": len(quality),
+    }
+    info_path.write_text(json.dumps(info, indent=2))
+    click.echo("\nTransport on validation (bucket-weighted means; lower is better):")
+    for name in ("none", "centroid", "flow"):
+        click.echo(
+            f"  {name:>8}: MMD^2 {summary[f'mmd_{name}']:.4f}   "
+            f"nearest winner {summary[f'nearest_{name}']:.3f}"
+        )
+    click.echo(f"\nDone. Checkpoint and tables in {output_dir}/")

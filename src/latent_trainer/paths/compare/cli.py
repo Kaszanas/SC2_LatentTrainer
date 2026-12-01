@@ -328,6 +328,43 @@ def cmd_tune(
 EVENT_METHODS = "linear_centroid,linear_nearest,optimal_transport,gradient_ascent"
 
 
+def _with_flow(
+    method_specs: list[MethodSpec], flow_checkpoint: Path | None
+) -> tuple[list[MethodSpec], object | None]:
+    """
+    Load a championship flow and make sure ``neural_flow`` is among the methods.
+
+    Parameters
+    ----------
+    method_specs : list[MethodSpec]
+        Requested methods.
+    flow_checkpoint : Path | None
+        Flow checkpoint; None leaves the methods unchanged (without
+        ``neural_flow``, which needs a flow).
+
+    Returns
+    -------
+    tuple[list[MethodSpec], object | None]
+        The methods and the loaded flow (in eval mode on the best device).
+    """
+    from latent_trainer.paths.flow import LitOTFlowMatching
+
+    if flow_checkpoint is None:
+        skipped = [s.name for s in method_specs if s.requires_flow_checkpoint]
+        if skipped:
+            print(f"Skipping {skipped} (no --flow_checkpoint).")
+        return [s for s in method_specs if not s.requires_flow_checkpoint], None
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    flow = LitOTFlowMatching.load_from_checkpoint(flow_checkpoint, map_location=device)
+    flow.eval()
+    if not any(s.requires_flow_checkpoint for s in method_specs):
+        method_specs = [
+            *method_specs,
+            *(s for s in DEFAULT_METHOD_SPECS if s.name == "neural_flow"),
+        ]
+    return method_specs, flow
+
+
 def _run_table(report) -> pd.DataFrame:
     """
     Return one row per (sample, method) with every scalar metric.
@@ -401,6 +438,12 @@ def _run_table(report) -> pd.DataFrame:
     default=None,
     help="Defaults to output/eval/<experiment>/paths_val/<anchor>min/.",
 )
+@click.option(
+    "--flow_checkpoint",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=None,
+    help="Championship flow (train-flow-event); adds neural_flow to the methods.",
+)
 def cmd_compare_event(
     results: Path,
     cache: Path,
@@ -412,6 +455,7 @@ def cmd_compare_event(
     methods: str,
     config: Path | None,
     output_dir: Path | None,
+    flow_checkpoint: Path | None,
 ) -> None:
     """
     Run the paper's path comparison on the event model at one game minute.
@@ -442,6 +486,8 @@ def cmd_compare_event(
         Tuned method hyperparameters.
     output_dir : Path | None
         Output directory.
+    flow_checkpoint : Path | None
+        Championship flow checkpoint.
     """
     from latent_trainer.paths.event_data import run_event_comparison
 
@@ -455,6 +501,7 @@ def cmd_compare_event(
     output_dir.mkdir(parents=True, exist_ok=True)
 
     method_specs = _parse_methods(methods)
+    method_specs, flow_model = _with_flow(method_specs, flow_checkpoint)
     if config is not None:
         method_specs = apply_config(method_specs, load_config(config))
     print(f"Methods: {[s.name for s in method_specs]}")
@@ -471,6 +518,7 @@ def cmd_compare_event(
         top_k=top_k,
         seed=seed,
         device=device,
+        flow_model=flow_model,
     )
     save_report(report, output_dir)
     _run_table(report).to_csv(output_dir / "runs.csv", index=False)
@@ -484,6 +532,7 @@ def cmd_compare_event(
                 "cache": str(cache),
                 "split": "val",
                 "anchor_min": anchor_min,
+                "flow_checkpoint": str(flow_checkpoint) if flow_checkpoint else None,
                 "n_samples": n_samples,
                 "n_steps": n_steps,
                 "top_k": top_k,
@@ -557,6 +606,12 @@ def cmd_compare_event(
     default=None,
     help="Defaults to output/eval/<experiment>/paths_val/moments_<anchor>/.",
 )
+@click.option(
+    "--flow_checkpoint",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=None,
+    help="Championship flow (train-flow-event); adds neural_flow to the methods.",
+)
 def cmd_compare_moments(
     results: Path,
     cache: Path,
@@ -569,6 +624,7 @@ def cmd_compare_moments(
     methods: str,
     config: Path | None,
     output_dir: Path | None,
+    flow_checkpoint: Path | None,
 ) -> None:
     """
     Run the paper's path comparison from the moments where games turned.
@@ -603,6 +659,8 @@ def cmd_compare_moments(
         Tuned method hyperparameters.
     output_dir : Path | None
         Output directory.
+    flow_checkpoint : Path | None
+        Championship flow checkpoint.
 
     Raises
     ------
@@ -634,6 +692,7 @@ def cmd_compare_moments(
     output_dir = output_dir or experiment_dir / "paths_val" / f"moments_{anchor}"
     output_dir.mkdir(parents=True, exist_ok=True)
     method_specs = _parse_methods(methods)
+    method_specs, flow_model = _with_flow(method_specs, flow_checkpoint)
     if config is not None:
         method_specs = apply_config(method_specs, load_config(config))
 
@@ -657,6 +716,7 @@ def cmd_compare_moments(
         n_steps=n_steps,
         top_k=top_k,
         device=device,
+        flow_model=flow_model,
     )
     record_table = pd.DataFrame(records)
     analysed = int(record_table["analysed"].sum())
@@ -687,6 +747,7 @@ def cmd_compare_moments(
                 "train_latents": str(latents_stem),
                 "selection": "seed == served, early, stable, cause == own",
                 "anchor": anchor,
+                "flow_checkpoint": str(flow_checkpoint) if flow_checkpoint else None,
                 "n_samples": n_samples,
                 "n_selected": len(moments),
                 "n_analysed": analysed,

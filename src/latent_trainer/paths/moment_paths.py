@@ -34,6 +34,7 @@ from latent_trainer.paths.event_data import (
     event_collate,
     prepare_anchor,
 )
+from latent_trainer.paths.flow import LitOTFlowMatching
 from latent_trainer.paths.latents import TickLatents
 
 # Columns of a moment carried into the per-sample records:
@@ -151,6 +152,7 @@ def analyse_moments(
     top_k: int,
     device: torch.device,
     min_bank: int = MIN_BANK,
+    flow_model: LitOTFlowMatching | None = None,
 ) -> tuple[list[PathRunResult], list[dict], dict[float, dict[str, str]]]:
     """
     Run every path method from each moment's anchor, one grid bucket at a time.
@@ -177,6 +179,8 @@ def analyse_moments(
         Device of the model.
     min_bank : int
         Reference winners a matchup needs, by default ``MIN_BANK``.
+    flow_model : LitOTFlowMatching | None
+        Championship flow for ``neural_flow``, by default None.
 
     Returns
     -------
@@ -229,6 +233,7 @@ def analyse_moments(
                 top_k=top_k,
                 collate=collate,
                 report_first_failure=not results,
+                flow_model=flow_model,
             )
             results.extend(found)
             records.append(
