@@ -612,6 +612,12 @@ def cmd_compare_event(
     default=None,
     help="Championship flow (train-flow-event); adds neural_flow to the methods.",
 )
+@click.option(
+    "--keep_tuning",
+    is_flag=True,
+    default=False,
+    help="Keep the tune-event tuning moments (left out by default).",
+)
 def cmd_compare_moments(
     results: Path,
     cache: Path,
@@ -625,6 +631,7 @@ def cmd_compare_moments(
     config: Path | None,
     output_dir: Path | None,
     flow_checkpoint: Path | None,
+    keep_tuning: bool,
 ) -> None:
     """
     Run the paper's path comparison from the moments where games turned.
@@ -661,6 +668,9 @@ def cmd_compare_moments(
         Output directory.
     flow_checkpoint : Path | None
         Championship flow checkpoint.
+    keep_tuning : bool
+        Keep the moments ``tune-event`` tuned on; they are dropped after the
+        draw by default, so a draw without them is unchanged.
 
     Raises
     ------
@@ -670,6 +680,7 @@ def cmd_compare_moments(
     from latent_trainer.evaluation.predict import load_event_model
     from latent_trainer.features.data_utils import load_event_cache
     from latent_trainer.paths.compare.results import ComparisonReport
+    from latent_trainer.paths.compare.tune_event import MOMENT_KEY
     from latent_trainer.paths.latents import TickLatents
     from latent_trainer.paths.moment_paths import (
         analyse_moments,
@@ -699,6 +710,17 @@ def cmd_compare_moments(
     moments = select_moments(
         pd.read_parquet(moments_path), served, n_samples, seed, anchor=anchor
     )
+    n_tuning = 0
+    tuning_path = experiment_dir / "tune_val" / "tuning_moments.parquet"
+    if not keep_tuning and tuning_path.exists():
+        key = list(MOMENT_KEY)
+        marked = moments.merge(
+            pd.read_parquet(tuning_path)[key].assign(tuning=True), on=key, how="left"
+        )
+        is_tuning = marked["tuning"].notna().to_numpy()
+        n_tuning = int(is_tuning.sum())
+        moments = moments[~is_tuning].reset_index(drop=True)
+    print(f"Tuning moments left out: {n_tuning}")
     print(
         f"Methods: {[s.name for s in method_specs]}; {len(moments)} moments in "
         f"{moments['anchor_s'].nunique()} anchor buckets"
@@ -750,6 +772,7 @@ def cmd_compare_moments(
                 "flow_checkpoint": str(flow_checkpoint) if flow_checkpoint else None,
                 "n_samples": n_samples,
                 "n_selected": len(moments),
+                "tuning_left_out": n_tuning,
                 "n_analysed": analysed,
                 "n_steps": n_steps,
                 "top_k": top_k,
