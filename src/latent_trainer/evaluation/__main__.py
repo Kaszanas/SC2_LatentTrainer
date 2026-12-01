@@ -1350,5 +1350,176 @@ def moments(results: Path, delta: float, sensitivity: str) -> None:
     click.echo(f"\nDone. Outputs in {out_dir}/")
 
 
+@cli.command("moment-causes")
+@click.option(
+    "--results",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    required=True,
+    help="final_results.json of the experiment.",
+)
+@click.option(
+    "--cache",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=DATA_DIR / "cached_dataset_events.pt",
+    show_default=True,
+)
+@click.option(
+    "--splits",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=DATA_DIR / "splits.json",
+    show_default=True,
+)
+@click.option("--n_samples", type=int, default=400, show_default=True)
+@click.option(
+    "--seed",
+    type=int,
+    default=42,
+    show_default=True,
+    help="Seed of the moment draw (42 = the moments of compare-moments).",
+)
+def moment_causes(
+    results: Path, cache: Path, splits: Path, n_samples: int, seed: int
+) -> None:
+    """
+    Attribute each moment's drop to time, stat channels and units (val only).
+
+    Uses the same moments as ``compare-moments`` (same selection and seed).
+
+    Parameters
+    ----------
+    results : Path
+        ``final_results.json`` of the experiment.
+    cache : Path
+        Events cache the models were trained on.
+    splits : Path
+        Split manifest of the cache.
+    n_samples : int
+        Moments to analyse.
+    seed : int
+        Seed of the moment draw and of the random deletion order.
+
+    Raises
+    ------
+    click.ClickException
+        If the moments are missing.
+    """
+    import numpy as np
+
+    from latent_trainer.analysis.eda.style import apply_style, save_figure
+    from latent_trainer.evaluation.moment_causes import (
+        explain_moment,
+        plot_deletion,
+        plot_top_causes,
+        summarise_moments,
+    )
+    from latent_trainer.paths.adapter import is_advice_channel
+    from latent_trainer.paths.event_data import event_collate
+    from latent_trainer.paths.moment_paths import select_moments
+
+    info = json.loads(results.read_text())
+    served = int(info["served"]["seed"])
+    experiment_dir = OUTPUT_DIR / "eval" / results.parent.name
+    moments_path = experiment_dir / "moments_val" / "moments.parquet"
+    if not moments_path.exists():
+        raise click.ClickException(f"{moments_path} missing; run moments first.")
+    moments = select_moments(
+        pd.read_parquet(moments_path), served, n_samples, seed, anchor="end"
+    )
+
+    bundle = load_event_cache(cache)
+    _check_data(results, cache, splits, bundle)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = load_event_model(info["served"]["checkpoint"], device)
+    vae = cast(suEventGuidedVAE, model.model)
+    data_config = model.hparams["data_config"]
+    games = EventSequenceDataset(
+        bundle.val,
+        slice_ticks=data_config["slice_ticks"],
+        drop_tail_frac=data_config["drop_tail_frac"],
+        crop=None,
+    )
+    collate = event_collate(model)
+    channels = list(vae.transform.output_names)
+    unit_names = list(model.hparams["unit_vocab"])
+    rng = np.random.default_rng(seed)
+
+    parts: dict[str, list[dict]] = {}
+    started = time.time()
+    for count, moment in enumerate(moments.itertuples(), start=1):
+        found = explain_moment(
+            vae,
+            games[int(moment.game)],
+            moment,
+            collate,
+            device,
+            channels,
+            unit_names,
+            rng,
+        )
+        for name, rows in found.items():
+            parts.setdefault(name, []).extend(rows)
+        if count % 25 == 0 or count == len(moments):
+            click.echo(f"  [{count}/{len(moments)}] {time.time() - started:.0f} s")
+
+    out_dir = experiment_dir / "moment_causes_val"
+    tables, figures = out_dir / "tables", out_dir / "figures"
+    tables.mkdir(parents=True, exist_ok=True)
+    frames = {name: pd.DataFrame(rows) for name, rows in parts.items()}
+    for name, frame in frames.items():
+        frame.to_parquet(out_dir / f"{name}.parquet")
+    moments.to_parquet(out_dir / "moments.parquet")
+    summary = summarise_moments(frames["causes"], moments, is_advice_channel).merge(
+        frames["drop"], on="sample_idx"
+    )
+    summary.to_csv(tables / "per_moment.csv", index=False)
+    deletion = (
+        frames["deletion"]
+        .groupby(["ranking", "fraction"])["left"]
+        .agg(["median", "mean"])
+        .reset_index()
+    )
+    deletion.to_csv(tables / "deletion.csv", index=False)
+    top = summary.groupby(["top_own_channel", "fight"]).size().unstack(fill_value=0)
+    top.to_csv(tables / "top_own_channel.csv")
+    apply_style()
+    save_figure(plot_deletion(frames["deletion"]), figures, "deletion")
+    save_figure(plot_top_causes(summary), figures, "top_causes")
+    (out_dir / "run_info.json").write_text(
+        json.dumps(
+            {
+                "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "results": str(results),
+                "served_seed": served,
+                "moments": str(moments_path),
+                "selection": "compare-moments --anchor end, same seed",
+                "n_samples": n_samples,
+                "seed": seed,
+                "n_moments": len(moments),
+                "seconds": round(time.time() - started, 1),
+            },
+            indent=2,
+        )
+    )
+    shares = summary[
+        [
+            "window_share",
+            "own_window_shapley",
+            "opponent_window_shapley",
+            "before_share_max",
+        ]
+    ]
+    click.echo("\nShare of the drop explained (median over moments):")
+    click.echo(shares.median().round(3).to_string())
+    click.echo("\nDeletion (median share of the drop left):")
+    click.echo(
+        deletion.pivot(index="fraction", columns="ranking", values="median")
+        .round(3)
+        .to_string()
+    )
+    click.echo("\nMost frequent top own channel:")
+    click.echo(summary["top_own_channel"].value_counts().head(8).to_string())
+    click.echo(f"\nDone. Outputs in {out_dir}/")
+
+
 if __name__ == "__main__":
     cli()

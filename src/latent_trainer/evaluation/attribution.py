@@ -180,6 +180,7 @@ def remove_unit_events(
     unit_id: int,
     player: int,
     event_types: torch.Tensor | None = None,
+    loop_range: tuple[int, int] | None = None,
 ) -> tuple[dict, int]:
     """
     Remove one unit type's events from one player's stream of a sample.
@@ -195,6 +196,9 @@ def remove_unit_events(
     event_types : torch.Tensor | None
         Only events of these type ids (e.g. deaths); None removes every
         event of the unit, by default None.
+    loop_range : tuple[int, int] | None
+        Only events with ``low < loop <= high``; None removes them at any
+        time, by default None.
 
     Returns
     -------
@@ -206,6 +210,9 @@ def remove_unit_events(
     chosen = stream["evt_unit"] == unit_id
     if event_types is not None:
         chosen &= torch.isin(stream["evt_type"].long(), event_types)
+    if loop_range is not None:
+        low, high = loop_range
+        chosen &= (stream["evt_loops"] > low) & (stream["evt_loops"] <= high)
     keep = ~chosen
     edited = dict(stream)
     for key in ("evt_type", "evt_unit", "evt_loops", "evt_slice"):
