@@ -17,6 +17,7 @@ analysed player is the one who lost ground, which can be the eventual winner.
 from __future__ import annotations
 
 import math
+import time
 from dataclasses import dataclass
 from typing import Sequence
 
@@ -276,6 +277,8 @@ def run_moment_buckets(
     results: list[PathRunResult] = []
     records: list[dict] = []
     unranked: dict[float, dict[str, str]] = {}
+    total = sum(len(bucket.moments) for bucket in buckets)
+    started = time.time()
     for bucket in buckets:
         setup, analysed, anchor_s = bucket.setup, bucket.analysed, bucket.anchor_s
         unranked[anchor_s] = setup.unranked
@@ -284,6 +287,13 @@ def run_moment_buckets(
             for row, replay in enumerate(analysed.dataset.replay_indices.tolist())
         }
         for moment in bucket.moments.itertuples():
+            # Progress, since this stage can take hours:
+            if records and len(records) % 100 == 0:
+                print(
+                    f"  paths: {len(records)}/{total} moments, "
+                    f"{(time.time() - started) / 60:.1f} min",
+                    flush=True,
+                )
             record = {"sample_idx": int(moment.sample_idx), "anchor_s": anchor_s}
             record |= {column: getattr(moment, column) for column in MOMENT_COLUMNS}
             row = row_of.get(int(moment.game))
