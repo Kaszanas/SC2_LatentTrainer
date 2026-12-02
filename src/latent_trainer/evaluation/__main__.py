@@ -2047,5 +2047,157 @@ def advice_outcome(
     click.echo(f"Done. Outputs in {out_dir}/")
 
 
+@cli.command("tail-check")
+@click.option(
+    "--cache",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=DATA_DIR / "cached_dataset_events.pt",
+    show_default=True,
+)
+@click.option(
+    "--split",
+    type=click.Choice(["train", "val"]),
+    default="train",
+    show_default=True,
+)
+@click.option("--seed", type=int, default=0, show_default=True)
+def tail_check(cache: Path, split: str, seed: int) -> None:
+    """
+    Measure how much of the game's end records the result (no model).
+
+    Per game, the loser's (and as a baseline the winner's) final collapse of
+    supply and army value below a share of their peak over the last 5 min,
+    summarised per game-length tercile against the 10% rule; plus the
+    readability of the winner from raw stat differences by time before the
+    end, in seconds and in shares of the game.
+
+    Parameters
+    ----------
+    cache : Path
+        Events cache.
+    split : str
+        Split to measure (train by default; no model is involved).
+    seed : int
+        Seed of the readability folds.
+    """
+    import matplotlib.pyplot as plt
+    import numpy as np
+
+    from latent_trainer.analysis.eda import style
+    from latent_trainer.evaluation.tail import (
+        THRESHOLDS,
+        WINDOW_S,
+        auc_curve,
+        collapse_signals,
+        collapse_tail,
+        pair_games,
+        readability,
+        tail_summary,
+    )
+
+    started = time.time()
+    bundle = load_event_cache(cache)
+    data = getattr(bundle, split)
+    games = pair_games(data)
+    minutes = games.minutes
+    edges = np.quantile(minutes, [1 / 3, 2 / 3])
+    names = np.array(
+        [
+            f"short (< {edges[0]:.0f} min)",
+            f"medium ({edges[0]:.0f}-{edges[1]:.0f} min)",
+            f"long (> {edges[1]:.0f} min)",
+        ]
+    )
+    groups = names[np.searchsorted(edges, minutes)]
+    ten_percent_s = 0.1 * minutes * 60
+    channel_index = {n: i for i, n in enumerate(bundle.stat_channel_names)}
+    loser = np.where(games.won0, 1, 0)
+    out_dir = OUTPUT_DIR / "eval" / f"tail_check_{split}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    click.echo("Collapse tails ...")
+    summaries, loser_tails = [], {}
+    for channel in ("foodUsed", "mineralsUsedActiveForces"):
+        for threshold in THRESHOLDS:
+            for side_name, side in (("loser", loser), ("winner", 1 - loser)):
+                tails = collapse_tail(
+                    data, games, side, channel_index[channel], threshold
+                )
+                if side_name == "loser":
+                    loser_tails[(channel, threshold)] = tails
+                summaries.append(
+                    tail_summary(tails, groups, ten_percent_s).assign(
+                        channel=channel, threshold=threshold, side=side_name
+                    )
+                )
+    summary = pd.concat(summaries, ignore_index=True)
+    summary.to_csv(out_dir / "collapse_tails.csv", index=False)
+
+    curves = {}
+    for unit in ("seconds", "share"):
+        click.echo(f"Readability by {unit} before the end ...")
+        curves[unit] = auc_curve(readability(data, games, unit, groups, seed))
+        curves[unit].to_csv(out_dir / f"auc_{unit}.csv", index=False)
+    signals = collapse_signals(data, games, channel_index)
+    signals.to_csv(out_dir / "collapse_medians.csv", index=False)
+
+    style.apply_style()
+    fig, axes = plt.subplots(1, 2, figsize=style.figure_size("double", 0.4))
+    main = loser_tails[("foodUsed", 0.8)]
+    for group in names:
+        tail = np.sort(main[(groups == group) & np.isfinite(main)])
+        axes[0].step(
+            tail, np.arange(1, len(tail) + 1) / len(tail), where="post", label=group
+        )
+        part = curves["seconds"][curves["seconds"]["group"] == group]
+        axes[1].plot(part["before"], part["auc"], marker="o", ms=2.5, lw=1)
+    axes[0].set_xlim(0, 180)
+    axes[0].set_xlabel("loser's final supply collapse (s)")
+    axes[0].set_ylabel("share of games")
+    axes[1].invert_xaxis()
+    axes[1].set_xlabel("seconds before the end")
+    axes[1].set_ylabel("AUC of the winner from stat differences")
+    axes[0].legend(loc="upper center", bbox_to_anchor=(1.1, -0.2), ncol=3)
+    fig.tight_layout()
+    style.save_figure(fig, out_dir / "figures", "tail_collapse")
+    (out_dir / "run_info.json").write_text(
+        json.dumps(
+            {
+                "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "cache": str(cache),
+                "split": split,
+                "n_games": len(minutes),
+                "length_edges_min": edges.round(2).tolist(),
+                "window_s": WINDOW_S,
+                "thresholds": list(THRESHOLDS),
+                "seed": seed,
+                "seconds": round(time.time() - started, 1),
+            },
+            indent=2,
+        )
+    )
+    columns = [
+        "group",
+        "n",
+        "share_collapsed",
+        "p50",
+        "p75",
+        "p90",
+        "ten_percent_p50",
+        "covered_by_10pct",
+        "intact_removed_p50",
+    ]
+    with pd.option_context("display.width", 220):
+        for side_name in ("loser", "winner"):
+            part = summary[
+                (summary["channel"] == "foodUsed")
+                & (summary["threshold"] == 0.8)
+                & (summary["side"] == side_name)
+            ]
+            click.echo(f"\nSupply collapse below 80% of the 5-min peak, {side_name}:")
+            click.echo(part[columns].round(3).to_string(index=False))
+    click.echo(f"Done in {time.time() - started:.0f} s. Outputs in {out_dir}/")
+
+
 if __name__ == "__main__":
     cli()
