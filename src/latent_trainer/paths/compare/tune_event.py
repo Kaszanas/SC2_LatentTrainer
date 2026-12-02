@@ -19,6 +19,7 @@ guidance scale is tuned.
 from __future__ import annotations
 
 from collections.abc import Callable
+from pathlib import Path
 from typing import Sequence
 
 import matplotlib.pyplot as plt
@@ -36,6 +37,35 @@ EVENT_TUNED_METHODS = (
     "linear_centroid,linear_nearest,optimal_transport,gradient_ascent,neural_flow"
 )
 MOMENT_KEY: tuple[str, ...] = ("game", "player", "start_s")
+
+
+def drop_tuning_moments(
+    moments: pd.DataFrame, tuning_path: Path
+) -> tuple[pd.DataFrame, int]:
+    """
+    Leave out the moments ``tune-event`` tuned the strategies on.
+
+    Parameters
+    ----------
+    moments : pd.DataFrame
+        Selected moments (``select_moments``), with the ``MOMENT_KEY`` columns.
+    tuning_path : Path
+        ``tuning_moments.parquet``; nothing is left out when it is missing.
+
+    Returns
+    -------
+    tuple[pd.DataFrame, int]
+        The moments without the tuning ones (``sample_idx`` kept, index
+        reset) and how many were left out.
+    """
+    if not tuning_path.exists():
+        return moments, 0
+    key = list(MOMENT_KEY)
+    marked = moments.merge(
+        pd.read_parquet(tuning_path)[key].assign(tuning=True), on=key, how="left"
+    )
+    is_tuning = marked["tuning"].notna().to_numpy()
+    return moments[~is_tuning].reset_index(drop=True), int(is_tuning.sum())
 
 
 def tuning_moments(

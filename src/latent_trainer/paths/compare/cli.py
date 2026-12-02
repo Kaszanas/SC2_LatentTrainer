@@ -680,7 +680,7 @@ def cmd_compare_moments(
     from latent_trainer.evaluation.predict import load_event_model
     from latent_trainer.features.data_utils import load_event_cache
     from latent_trainer.paths.compare.results import ComparisonReport
-    from latent_trainer.paths.compare.tune_event import MOMENT_KEY
+    from latent_trainer.paths.compare.tune_event import drop_tuning_moments
     from latent_trainer.paths.latents import TickLatents
     from latent_trainer.paths.moment_paths import (
         analyse_moments,
@@ -711,15 +711,10 @@ def cmd_compare_moments(
         pd.read_parquet(moments_path), served, n_samples, seed, anchor=anchor
     )
     n_tuning = 0
-    tuning_path = experiment_dir / "tune_val" / "tuning_moments.parquet"
-    if not keep_tuning and tuning_path.exists():
-        key = list(MOMENT_KEY)
-        marked = moments.merge(
-            pd.read_parquet(tuning_path)[key].assign(tuning=True), on=key, how="left"
+    if not keep_tuning:
+        moments, n_tuning = drop_tuning_moments(
+            moments, experiment_dir / "tune_val" / "tuning_moments.parquet"
         )
-        is_tuning = marked["tuning"].notna().to_numpy()
-        n_tuning = int(is_tuning.sum())
-        moments = moments[~is_tuning].reset_index(drop=True)
     print(f"Tuning moments left out: {n_tuning}")
     print(
         f"Methods: {[s.name for s in method_specs]}; {len(moments)} moments in "

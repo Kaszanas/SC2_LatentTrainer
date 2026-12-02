@@ -621,6 +621,12 @@ def cmd_train_flow_event(
 @click.option("--k", type=int, default=100, show_default=True)
 @click.option("--delta", type=float, default=0.10, show_default=True)
 @click.option("--min_group", type=int, default=10, show_default=True)
+@click.option(
+    "--tag",
+    default="",
+    help="Suffix of the output folder (e.g. 'all' for --n_samples 0), so the "
+    "default draw's outputs stay.",
+)
 def cmd_moment_neighbours(
     results: Path,
     cache: Path,
@@ -629,6 +635,7 @@ def cmd_moment_neighbours(
     k: int,
     delta: float,
     min_group: int,
+    tag: str,
 ) -> None:
     """
     Compare each moment's player with matched training players (val only).
@@ -653,6 +660,8 @@ def cmd_moment_neighbours(
         Win-chance fall that counts as dropping.
     min_group : int
         Fewest held-on and dropped neighbours to answer.
+    tag : str
+        Output folder suffix; the tuning moments are always left out.
 
     Raises
     ------
@@ -663,6 +672,7 @@ def cmd_moment_neighbours(
 
     from latent_trainer.features.data_utils import load_event_cache
     from latent_trainer.paths.adapter import is_advice_channel
+    from latent_trainer.paths.compare.tune_event import drop_tuning_moments
     from latent_trainer.paths.latents import TickLatents
     from latent_trainer.paths.moment_paths import select_moments
     from latent_trainer.paths.neighbours import (
@@ -688,6 +698,10 @@ def cmd_moment_neighbours(
     moments = select_moments(
         pd.read_parquet(moments_path), seed_model, n_samples, seed, anchor="end"
     )
+    moments, n_tuning = drop_tuning_moments(
+        moments, experiment_dir / "tune_val" / "tuning_moments.parquet"
+    )
+    click.echo(f"{len(moments)} moments ({n_tuning} tuning moments left out)")
     temperature = float(json.loads(temperature_path.read_text())["temperature"])
     click.echo("Loading latents and cache ...")
     train, val = TickLatents.load(stems["train"]), TickLatents.load(stems["val"])
@@ -730,7 +744,7 @@ def cmd_moment_neighbours(
         if count % 50 == 0 or count == len(moments):
             click.echo(f"  [{count}/{len(moments)}] {time.time() - started:.0f} s")
 
-    out_dir = experiment_dir / "neighbours_val"
+    out_dir = experiment_dir / ("neighbours_val" + (f"_{tag}" if tag else ""))
     out_dir.mkdir(parents=True, exist_ok=True)
     columns = ["sample_idx", "game", "player", "kind", "fight", "start_s", "end_s"]
     per_moment = pd.DataFrame(summaries).merge(moments[columns], on="sample_idx")

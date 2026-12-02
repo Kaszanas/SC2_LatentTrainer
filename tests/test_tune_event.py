@@ -191,3 +191,23 @@ def test_nearest_target_handles_small_banks_and_a_single_neighbour():
     torch.testing.assert_close(
         nearest_winning_target(start, win, k=2), win[[0, 2]].mean(0)
     )
+
+
+def test_drop_tuning_moments_removes_only_listed_moments(tmp_path):
+    """Moments in the tuning file go; the rest keep their sample_idx."""
+    from latent_trainer.paths.compare.tune_event import drop_tuning_moments
+
+    moments = pd.DataFrame(
+        {
+            "game": [1, 1, 2, 3],
+            "player": [0, 1, 0, 0],
+            "start_s": [10.0, 10.0, 50.0, 70.0],
+            "sample_idx": [0, 1, 2, 3],
+        }
+    )
+    path = tmp_path / "tuning.parquet"
+    moments.iloc[[1, 3]].to_parquet(path)
+    kept, n = drop_tuning_moments(moments, path)
+    assert n == 2 and kept["sample_idx"].tolist() == [0, 2]
+    same, none = drop_tuning_moments(moments, tmp_path / "missing.parquet")
+    assert none == 0 and same is moments
