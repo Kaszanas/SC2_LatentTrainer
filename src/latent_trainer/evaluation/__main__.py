@@ -1377,8 +1377,14 @@ def moments(results: Path, delta: float, sensitivity: str) -> None:
     show_default=True,
     help="Seed of the moment draw (42 = the moments of compare-moments).",
 )
+@click.option(
+    "--tag",
+    default="",
+    help="Suffix of the output folder (e.g. 'all' for --n_samples 0), so the "
+    "default draw's outputs stay.",
+)
 def moment_causes(
-    results: Path, cache: Path, splits: Path, n_samples: int, seed: int
+    results: Path, cache: Path, splits: Path, n_samples: int, seed: int, tag: str
 ) -> None:
     """
     Attribute each moment's drop to time, stat channels and units (val only).
@@ -1397,6 +1403,8 @@ def moment_causes(
         Moments to analyse.
     seed : int
         Seed of the moment draw and of the random deletion order.
+    tag : str
+        Output folder suffix; the tuning moments are always left out.
 
     Raises
     ------
@@ -1413,6 +1421,7 @@ def moment_causes(
         summarise_moments,
     )
     from latent_trainer.paths.adapter import is_advice_channel
+    from latent_trainer.paths.compare.tune_event import drop_tuning_moments
     from latent_trainer.paths.event_data import event_collate
     from latent_trainer.paths.moment_paths import select_moments
 
@@ -1425,6 +1434,10 @@ def moment_causes(
     moments = select_moments(
         pd.read_parquet(moments_path), served, n_samples, seed, anchor="end"
     )
+    moments, n_tuning = drop_tuning_moments(
+        moments, experiment_dir / "tune_val" / "tuning_moments.parquet"
+    )
+    click.echo(f"{len(moments)} moments ({n_tuning} tuning moments left out)")
 
     bundle = load_event_cache(cache)
     _check_data(results, cache, splits, bundle)
@@ -1461,7 +1474,8 @@ def moment_causes(
         if count % 25 == 0 or count == len(moments):
             click.echo(f"  [{count}/{len(moments)}] {time.time() - started:.0f} s")
 
-    out_dir = experiment_dir / "moment_causes_val"
+    suffix = f"_{tag}" if tag else ""
+    out_dir = experiment_dir / f"moment_causes_val{suffix}"
     tables, figures = out_dir / "tables", out_dir / "figures"
     tables.mkdir(parents=True, exist_ok=True)
     frames = {name: pd.DataFrame(rows) for name, rows in parts.items()}
@@ -1534,7 +1548,12 @@ def moment_causes(
     default=DATA_DIR / "cached_dataset_events.pt",
     show_default=True,
 )
-def moment_pricing(results: Path, cache: Path) -> None:
+@click.option(
+    "--tag",
+    default="",
+    help="Folder suffix of the Part A and C runs to read, and of the output.",
+)
+def moment_pricing(results: Path, cache: Path, tag: str) -> None:
     """
     Price the held-on players' alternative at each answered moment (val only).
 
@@ -1547,6 +1566,8 @@ def moment_pricing(results: Path, cache: Path) -> None:
         ``final_results.json`` of the experiment.
     cache : Path
         Events cache the models were trained on.
+    tag : str
+        Folder suffix shared with the Part A and C runs.
 
     Raises
     ------
@@ -1559,8 +1580,11 @@ def moment_pricing(results: Path, cache: Path) -> None:
 
     info = json.loads(results.read_text())
     experiment_dir = OUTPUT_DIR / "eval" / results.parent.name
-    c_dir = experiment_dir / "neighbours_val"
-    a_table = experiment_dir / "moment_causes_val" / "tables" / "per_moment.csv"
+    suffix = f"_{tag}" if tag else ""
+    c_dir = experiment_dir / f"neighbours_val{suffix}"
+    a_table = (
+        experiment_dir / f"moment_causes_val{suffix}" / "tables" / "per_moment.csv"
+    )
     for path in (c_dir / "per_moment.csv", c_dir / "items.parquet", a_table):
         if not path.exists():
             raise click.ClickException(f"{path} missing; run Parts A and C first.")
@@ -1610,7 +1634,7 @@ def moment_pricing(results: Path, cache: Path) -> None:
         if count % 50 == 0 or count == len(c_moments):
             click.echo(f"  [{count}/{len(c_moments)}] {time.time() - started:.0f} s")
 
-    out_dir = experiment_dir / "moment_pricing_val"
+    out_dir = experiment_dir / f"moment_pricing_val{suffix}"
     out_dir.mkdir(parents=True, exist_ok=True)
     table = pd.DataFrame(rows)
     table.to_csv(out_dir / "per_moment.csv", index=False)
@@ -2197,6 +2221,251 @@ def tail_check(cache: Path, split: str, seed: int) -> None:
             click.echo(f"\nSupply collapse below 80% of the 5-min peak, {side_name}:")
             click.echo(part[columns].round(3).to_string(index=False))
     click.echo(f"Done in {time.time() - started:.0f} s. Outputs in {out_dir}/")
+
+
+@cli.command("feedback-report")
+@click.option(
+    "--results",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    required=True,
+    help="final_results.json of the experiment.",
+)
+@click.option(
+    "--tag",
+    default="",
+    help="Folder suffix of the Part A, B and C runs ('all' for every moment).",
+)
+@click.option(
+    "--strategy_run",
+    default=None,
+    help="paths_val folder of the strategies; default moments_end_all with "
+    "--tag all, else moments_end_tuned.",
+)
+@click.option(
+    "--advice_run",
+    default="advice_outcome_val_controllable_allmoments",
+    show_default=True,
+    help="advice-outcome folder whose states check confidence against outcomes.",
+)
+@click.option("--n_examples", type=int, default=3, show_default=True)
+@click.option("--n_boot", type=int, default=500, show_default=True)
+@click.option("--seed", type=int, default=42, show_default=True)
+def feedback_report(
+    results: Path,
+    tag: str,
+    strategy_run: str | None,
+    advice_run: str,
+    n_examples: int,
+    n_boot: int,
+    seed: int,
+) -> None:
+    """
+    Assemble feedback per moment and per game from the saved analyses.
+
+    Joins the moments with Part A (why), the championship flow (what to do),
+    Part C (what similar players did) and Part B (what it would have saved),
+    assigns each moment a confidence, sums each player's moments per game,
+    checks confidence against real outcomes (advice-outcome states) and
+    writes rendered examples.
+
+    Parameters
+    ----------
+    results : Path
+        ``final_results.json`` of the experiment.
+    tag : str
+        Folder suffix of the Part A, B and C runs.
+    strategy_run : str | None
+        ``paths_val`` folder of the strategy run.
+    advice_run : str
+        ``advice-outcome`` folder with ``states.parquet``.
+    n_examples : int
+        Examples per confidence level (and games) in ``examples.md``.
+    n_boot : int
+        Bootstrap resamples of games for the confidence check.
+    seed : int
+        Seed of the example draw and the bootstrap.
+
+    Raises
+    ------
+    click.ClickException
+        If an input is missing.
+    """
+    import pickle
+
+    import numpy as np
+
+    from latent_trainer.evaluation.advice_outcome import evaluate_source
+    from latent_trainer.evaluation.feedback_report import (
+        build_records,
+        consensus_channels,
+        flow_advice,
+        game_summaries,
+        moment_key,
+        own_causes,
+        render_game,
+        render_moment,
+    )
+
+    info = json.loads(results.read_text())
+    experiment_dir = OUTPUT_DIR / "eval" / results.parent.name
+    suffix = f"_{tag}" if tag else ""
+    strategy_run = strategy_run or (
+        "moments_end_all" if tag == "all" else "moments_end_tuned"
+    )
+    a_dir = experiment_dir / f"moment_causes_val{suffix}"
+    c_dir = experiment_dir / f"neighbours_val{suffix}"
+    b_dir = experiment_dir / f"moment_pricing_val{suffix}"
+    run_dir = experiment_dir / "paths_val" / strategy_run
+    needed = [
+        a_dir / "moments.parquet",
+        a_dir / "causes.parquet",
+        a_dir / "tables" / "per_moment.csv",
+        c_dir / "per_moment.csv",
+        c_dir / "items.parquet",
+        b_dir / "per_moment.csv",
+        run_dir / "samples.csv",
+        run_dir / "runs.csv",
+        run_dir / "report.pkl",
+    ]
+    for needed_path in needed:
+        if not needed_path.exists():
+            raise click.ClickException(f"{needed_path} missing.")
+    rng = np.random.default_rng(seed)
+
+    moments = pd.read_parquet(a_dir / "moments.parquet")
+    samples = pd.read_csv(run_dir / "samples.csv")
+    runs = pd.read_csv(run_dir / "runs.csv")
+    # Strategy-run sample_idx to Part A's, through the moment key:
+    a_of_key = dict(zip(moment_key(moments), moments["sample_idx"]))
+    a_of_run = {
+        int(run_idx): a_of_key[key]
+        for run_idx, key in zip(samples["sample_idx"], moment_key(samples))
+        if key in a_of_key
+    }
+    click.echo(f"{len(moments)} moments; {len(a_of_run)} of them in {strategy_run}")
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = load_event_model(info["served"]["checkpoint"], device)
+    vae = cast(suEventGuidedVAE, model.model)
+    report = pickle.loads((run_dir / "report.pkl").read_bytes())
+    wanted = [r for r in report.results if int(r.sample_idx) in a_of_run]
+    flow = flow_advice(
+        vae,
+        wanted,
+        samples.set_index("sample_idx")["race"],
+        list(vae.transform.output_names),
+    )
+    if len(flow):
+        flow["sample_idx"] = flow["sample_idx"].map(a_of_run)
+    consensus = consensus_channels(runs[runs["sample_idx"].isin(a_of_run)])
+    consensus.index = consensus.index.map(a_of_run)
+
+    records = build_records(
+        moments,
+        own_causes(pd.read_parquet(a_dir / "causes.parquet")),
+        pd.read_csv(a_dir / "tables" / "per_moment.csv"),
+        pd.read_csv(c_dir / "per_moment.csv"),
+        pd.read_parquet(c_dir / "items.parquet"),
+        pd.read_csv(b_dir / "per_moment.csv"),
+        flow,
+        consensus,
+    )
+    games = game_summaries(records)
+
+    # Does following the flow's advice matter more at high confidence?
+    checks = []
+    states_path = experiment_dir / advice_run / "states.parquet"
+    if states_path.exists():
+        states = pd.read_parquet(states_path)
+        states = states[states["anchor_set"] == "moments"].copy()
+        level_of = dict(zip(moment_key(records), records["confidence"]))
+        states["confidence"] = moment_key(states).map(level_of)
+        for level in ("high", "medium", "low", None):
+            part = states if level is None else states[states["confidence"] == level]
+            if level is None:
+                part = part[part["confidence"].notna()]
+            if part["align_neural_flow"].notna().sum() < 50:
+                continue
+            checks.append(
+                {"confidence": level or "all"}
+                | evaluate_source(part, "align_neural_flow", None, rng, n_boot)
+            )
+    else:
+        click.echo(f"{states_path} missing; confidence not checked on outcomes.")
+
+    out_dir = experiment_dir / f"feedback_val{suffix}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stored = records.copy()
+    for column in ("why", "what_to_do", "consensus", "similar"):
+        stored[column] = stored[column].map(json.dumps)
+    stored.to_parquet(out_dir / "moments.parquet")
+    stored_games = games.copy()
+    for column in ("themes", "sample_idxs"):
+        stored_games[column] = stored_games[column].map(json.dumps)
+    stored_games.to_parquet(out_dir / "games.parquet")
+    summary = (
+        records.groupby(["confidence", "fight"])
+        .agg(
+            n=("sample_idx", "size"),
+            median_drop=("drop", "median"),
+            with_advice=("what_to_do", lambda s: float(s.map(bool).mean())),
+            median_recovered=("recovered", "median"),
+        )
+        .reset_index()
+    )
+    summary.to_csv(out_dir / "summary.csv", index=False)
+    checks_table = pd.DataFrame(checks)
+    checks_table.to_csv(out_dir / "confidence_vs_outcome.csv", index=False)
+
+    indexed = records.set_index("sample_idx", drop=False)
+    lines = ["# Feedback examples (validation; drawn at random)", ""]
+    for level in ("high", "medium", "low"):
+        pool = records[records["confidence"] == level]
+        if pool.empty:
+            continue
+        lines += [f"## Moments with {level} confidence", ""]
+        picked = rng.choice(len(pool), min(n_examples, len(pool)), replace=False)
+        for i in sorted(picked):
+            lines += [render_moment(pool.iloc[i]), ""]
+    several = games[games["n_moments"] >= 2]
+    if len(several):
+        lines += ["## Games (each player's moments together)", ""]
+        picked = rng.choice(len(several), min(n_examples, len(several)), replace=False)
+        for i in sorted(picked):
+            lines += [render_game(several.iloc[i], indexed), ""]
+    (out_dir / "examples.md").write_text("\n".join(lines), encoding="utf-8")
+    (out_dir / "run_info.json").write_text(
+        json.dumps(
+            {
+                "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "results": str(results),
+                "tag": tag,
+                "strategy_run": strategy_run,
+                "advice_run": advice_run,
+                "n_moments": len(records),
+                "n_games": len(games),
+                "seed": seed,
+            },
+            indent=2,
+        )
+    )
+    with pd.option_context("display.width", 200):
+        click.echo("\nMoments by confidence:")
+        click.echo(records["confidence"].value_counts().to_string())
+        click.echo(summary.round(3).to_string(index=False))
+        click.echo(
+            f"\nGames: {len(games)} player-games, median "
+            f"{games['n_moments'].median():.0f} moment(s); "
+            f"{(games['n_high'] > 0).mean():.0%} with high-confidence advice."
+        )
+        if len(checks_table):
+            click.echo("\nFollowing the flow's advice vs real outcomes, by confidence:")
+            click.echo(
+                checks_table[["confidence", "n", "coef", "coef_low", "coef_high"]]
+                .round(3)
+                .to_string(index=False)
+            )
+    click.echo(f"Done. Outputs in {out_dir}/")
 
 
 if __name__ == "__main__":
