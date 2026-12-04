@@ -26,6 +26,15 @@ import pandas as pd
 import torch
 from mlflow import MlflowClient
 
+from latent_trainer.evaluation.architectures import (
+    EVAL_TAIL_FRAC,
+    align,
+    expressiveness,
+    minute_curve,
+    seed_mean_difference,
+    seed_metrics,
+    select,
+)
 from latent_trainer.evaluation.attribution import minute_baseline
 from latent_trainer.evaluation.compare import at_times, paired_comparison, seed_pairs
 from latent_trainer.evaluation.context import game_context
@@ -61,6 +70,7 @@ from latent_trainer.features.data_utils import load_and_normalize, load_event_ca
 from latent_trainer.features.splits import SplitManifest
 from latent_trainer.features.type import EventDataBundle, EventSequenceDataset
 from latent_trainer.hyperparameter_search.guided_vae import truncate_columns
+from latent_trainer.models.ablations import ABLATIONS, ablation_name
 from latent_trainer.models.event_guided_vae import suEventGuidedVAE
 from latent_trainer.settings import (
     DATA_DIR,
@@ -565,6 +575,373 @@ def compare_models(
     click.echo(shown.round(4).to_string(index=False))
     click.echo(summary.round(3).to_string(index=False))
     click.echo(f"Comparison written to {out_dir}")
+
+
+ARCH_PAIRED_MINUTES = (5.0, 10.0, 15.0)
+
+
+def _epoch_seconds(client: MlflowClient, run_id: str) -> float:
+    """
+    Median wall-clock seconds per training epoch of a run.
+
+    Parameters
+    ----------
+    client : MlflowClient
+        Client of the tracking store.
+    run_id : str
+        Training run.
+
+    Returns
+    -------
+    float
+        Median gap between the first logs of consecutive epochs; NaN if the
+        run logged fewer than two epochs.
+    """
+    starts: dict[int, int] = {}
+    for metric in client.get_metric_history(run_id, "epoch"):
+        epoch = int(metric.value)
+        starts[epoch] = min(starts.get(epoch, metric.timestamp), metric.timestamp)
+    ordered = [starts[e] for e in sorted(starts)]
+    if len(ordered) < 2:
+        return float("nan")
+    gaps = [b - a for a, b in zip(ordered, ordered[1:], strict=False)]
+    return float(pd.Series(gaps).median() / 1000.0)
+
+
+def _logged_at_epoch(client: MlflowClient, run_id: str, key: str, epoch: int) -> float:
+    """
+    Value of a validation metric at the checkpoint's epoch, NaN if absent.
+
+    Parameters
+    ----------
+    client : MlflowClient
+        Client of the tracking store.
+    run_id : str
+        Training run.
+    key : str
+        Metric name.
+    epoch : int
+        Checkpoint epoch.
+
+    Returns
+    -------
+    float
+        The last value logged at that epoch.
+    """
+    steps = {
+        m.step
+        for m in client.get_metric_history(run_id, "epoch")
+        if int(m.value) == epoch
+    }
+    values = [
+        m.value for m in client.get_metric_history(run_id, key) if m.step in steps
+    ]
+    return float(values[-1]) if values else float("nan")
+
+
+def _score_run(
+    run: dict,
+    bundle: EventDataBundle,
+    device: torch.device,
+    client: MlflowClient,
+    out_dir: Path,
+    force: bool,
+) -> tuple[pd.DataFrame, dict]:
+    """
+    Per-tick validation predictions and run facts of one seed, on the 10% tail.
+
+    Saved next to a ``run.json``; reused when the checkpoint and tail match.
+
+    Parameters
+    ----------
+    run : dict
+        ``seed``, ``run_id`` and ``checkpoint`` from ``final_results.json``.
+    bundle : EventDataBundle
+        The training cache.
+    device : torch.device
+        Device of the model.
+    client : MlflowClient
+        Client of the tracking store.
+    out_dir : Path
+        ``output/eval/<experiment>/val_arch/s<seed>``.
+    force : bool
+        Recompute even if saved.
+
+    Returns
+    -------
+    tuple[pd.DataFrame, dict]
+        The predictions and ``params``, ``recon_mse`` (scaled channels, mean
+        over observed player-ticks and channels), ``forecast_loss`` (as
+        logged, on the row's own tail), ``s_per_epoch`` and ``epoch``.
+    """
+    ticks_path, info_path = out_dir / "ticks.parquet", out_dir / "run.json"
+    if not force and ticks_path.exists() and info_path.exists():
+        info = json.loads(info_path.read_text())
+        same = (
+            info["checkpoint"] == str(run["checkpoint"])
+            and info["tail_frac"] == EVAL_TAIL_FRAC
+        )
+        if same:
+            return pd.read_parquet(ticks_path), info
+    model = load_event_model(run["checkpoint"], device)
+    checkpoint = torch.load(run["checkpoint"], map_location="cpu", weights_only=False)
+    epoch = int(checkpoint["epoch"])
+    ticks = predict_ticks(
+        model,
+        bundle.val,
+        bundle.split_ids["val"],
+        device,
+        drop_tail_frac=EVAL_TAIL_FRAC,
+    )
+    profile = reconstruction_profile(
+        model, bundle.val, device, drop_tail_frac=EVAL_TAIL_FRAC
+    )
+    # Recon: n is per minute (same for every channel).
+    observed = profile.groupby("minute")["n"].first().sum()
+    recon_mse = profile["sq_sum"].sum() / observed / profile["channel"].nunique()
+    info = {
+        "checkpoint": str(run["checkpoint"]),
+        "seed": run["seed"],
+        "tail_frac": EVAL_TAIL_FRAC,
+        "epoch": epoch,
+        "params": sum(p.numel() for p in model.model.parameters()),
+        "recon_mse": float(recon_mse),
+        "forecast_loss": _logged_at_epoch(
+            client, run["run_id"], "val_forecast_loss", epoch
+        ),
+        "s_per_epoch": _epoch_seconds(client, run["run_id"]),
+    }
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ticks.to_parquet(ticks_path)
+    info_path.write_text(json.dumps(info, indent=2))
+    del model
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    return ticks, info
+
+
+@cli.command("compare-architectures")
+@click.option(
+    "--baseline",
+    default="event_v1",
+    show_default=True,
+    help="Baseline experiment (row A1); rows are <baseline>_<row>.",
+)
+@click.option(
+    "--rows",
+    default=",".join(ABLATIONS),
+    show_default=True,
+    help="Comma-separated ablation rows; untrained rows are skipped.",
+)
+@click.option(
+    "--cache",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=DATA_DIR / "cached_dataset_events.pt",
+    show_default=True,
+)
+@click.option(
+    "--splits",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=DATA_DIR / "splits.json",
+    show_default=True,
+)
+@click.option("--n_boot", type=int, default=1000, show_default=True)
+@click.option("--force", is_flag=True, help="Recompute saved predictions.")
+def compare_architectures(
+    baseline: str, rows: str, cache: Path, splits: Path, n_boot: int, force: bool
+) -> None:
+    """
+    Compare the ablation rows with the baseline on validation; pick the served model.
+
+    Every seed of every row is scored on the same ticks (10% tail); the
+    comparison is seed mean minus baseline seed mean with series-clustered
+    intervals, plus the served seeds per minute (DeLong, McNemar). The rule
+    is :func:`latent_trainer.evaluation.architectures.select`.
+
+    Parameters
+    ----------
+    baseline : str
+        Baseline experiment name.
+    rows : str
+        Comma-separated ablation rows.
+    cache : Path
+        Events cache the models were trained on.
+    splits : Path
+        Split manifest.
+    n_boot : int
+        Bootstrap replicates.
+    force : bool
+        Recompute saved predictions.
+
+    Raises
+    ------
+    click.BadParameter
+        If a row is unknown.
+    click.ClickException
+        If the baseline is not trained.
+    """
+    wanted = [row.strip() for row in rows.split(",") if row.strip()]
+    unknown = [row for row in wanted if row not in ABLATIONS]
+    if unknown:
+        raise click.BadParameter(f"unknown rows {unknown}", param_hint="--rows")
+    hpo = OUTPUT_DIR / "hpo"
+    experiments = {"A1": baseline} | {
+        row: ablation_name(baseline, row) for row in wanted
+    }
+    present = {}
+    for row, name in experiments.items():
+        results = hpo / name / "final_results.json"
+        if results.exists():
+            present[row] = results
+        elif row == "A1":
+            raise click.ClickException(f"{results} missing; train the baseline first")
+        else:
+            click.echo(f"{row}: {name} not trained, skipped")
+
+    bundle = load_event_cache(cache)
+    for results in present.values():
+        _check_data(results, cache, splits, bundle)
+    manifest = SplitManifest.load(splits)
+    series_of = {
+        ref.replay_id: ref.series or ref.replay_id for ref in manifest.refs("val")
+    }
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    client = MlflowClient(DEFAULT_MLFLOW_URI)
+
+    ticks: dict[str, list[pd.DataFrame]] = {}
+    infos: dict[str, list[dict]] = {}
+    served: dict[str, int] = {}
+    for row, results in present.items():
+        name = results.parent.name
+        final = json.loads(results.read_text())
+        served[row] = int(final["served"]["seed"])
+        ticks[row], infos[row] = [], []
+        for run in final["runs"]:
+            click.echo(f"{row} ({name}) seed {run['seed']}")
+            frame, info = _score_run(
+                run,
+                bundle,
+                device,
+                client,
+                OUTPUT_DIR / "eval" / name / "val_arch" / f"s{run['seed']}",
+                force,
+            )
+            ticks[row].append(frame.assign(seed=run["seed"]))
+            infos[row].append(info)
+
+    # Align: every seed of every row on the same (game, tick) rows.
+    order = list(present)
+    flat = align([frame for row in order for frame in ticks[row]])
+    position = 0
+    for row in order:
+        n = len(ticks[row])
+        ticks[row] = flat[position : position + n]
+        position += n
+    series = ticks["A1"][0]["replay_id"].map(series_of).to_numpy()
+
+    out_dir = OUTPUT_DIR / "eval" / "architectures_val"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    facts = ("params", "recon_mse", "forecast_loss", "s_per_epoch", "epoch")
+    per_seed_rows, curve_rows = [], []
+    for row in order:
+        for frame, info in zip(ticks[row], infos[row], strict=True):
+            seed = int(frame["seed"].iloc[0])
+            per_seed_rows.append(
+                {
+                    "row": row,
+                    "seed": seed,
+                    **seed_metrics(frame),
+                    **{key: info[key] for key in facts},
+                }
+            )
+            curve_rows.append(minute_curve(frame).assign(row=row, seed=seed))
+    per_seed = pd.DataFrame(per_seed_rows)
+    curves = pd.concat(curve_rows, ignore_index=True)
+    curves_mean = (
+        curves.groupby(["row", "time"], sort=False)["auc"]
+        .agg(["mean", "std"])
+        .reset_index()
+    )
+
+    def with_series(frames: list[pd.DataFrame]) -> pd.DataFrame:
+        table = pd.concat(frames, ignore_index=True)
+        table["series"] = table["replay_id"].map(series_of)
+        return at_times(table, [m * 60.0 for m in ARCH_PAIRED_MINUTES])
+
+    baseline_times = with_series(ticks["A1"])
+    summary_rows = []
+    metrics_listed = (
+        "auc_all",
+        "ece_all",
+        "auc_last",
+        "recon_mse",
+        "forecast_loss",
+        "s_per_epoch",
+    )
+    for row in order:
+        mine = per_seed[per_seed["row"] == row]
+        record: dict = {
+            "row": row,
+            "experiment": experiments[row],
+            "label": "baseline" if row == "A1" else ABLATIONS[row]["label"],
+            "servable": True if row == "A1" else ABLATIONS[row]["servable"],
+            "n_seeds": len(mine),
+            "served_seed": served[row],
+            "params": int(mine["params"].iloc[0]),
+        }
+        for metric in metrics_listed:
+            record[f"{metric}_mean"] = float(mine[metric].mean())
+            record[f"{metric}_std"] = float(mine[metric].std(ddof=1))
+        if row == "A1":
+            for short in ("auc", "ece"):
+                for suffix in ("diff", "diff_low", "diff_high"):
+                    record[f"{short}_{suffix}"] = 0.0
+        else:
+            diff = seed_mean_difference(ticks[row], ticks["A1"], series, n_boot)
+            for metric, short in (("auc_all", "auc"), ("ece_all", "ece")):
+                value, low, high = diff[metric]
+                record[f"{short}_diff"] = value
+                record[f"{short}_diff_low"] = low
+                record[f"{short}_diff_high"] = high
+            paired_table = paired_comparison(
+                with_series(ticks[row]),
+                baseline_times,
+                served[row],
+                served["A1"],
+                n_boot,
+            )
+            paired_table.to_csv(out_dir / f"paired_{row}.csv", index=False)
+        record.update(expressiveness(OUTPUT_DIR / "eval" / experiments[row]))
+        summary_rows.append(record)
+        click.echo(
+            f"{row}: AUC {record['auc_all_mean']:.4f} "
+            f"(diff {record['auc_diff']:+.4f} [{record['auc_diff_low']:+.4f}, "
+            f"{record['auc_diff_high']:+.4f}]), ECE {record['ece_all_mean']:.4f} "
+            f"(diff {record['ece_diff']:+.4f})"
+        )
+    summary = pd.DataFrame(summary_rows)
+    selection = select(summary)
+
+    per_seed.to_csv(out_dir / "per_seed.csv", index=False)
+    curves.to_csv(out_dir / "minute_auc_per_seed.csv", index=False)
+    curves_mean.to_csv(out_dir / "minute_auc.csv", index=False)
+    summary.to_csv(out_dir / "summary.csv", index=False)
+    (out_dir / "selection.json").write_text(json.dumps(selection, indent=2))
+    run_info = {
+        "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "baseline": baseline,
+        "experiments": {row: experiments[row] for row in order},
+        "skipped": [row for row in experiments if row not in present],
+        "cache_sha256": file_sha256(cache),
+        "tail_frac": EVAL_TAIL_FRAC,
+        "n_boot": n_boot,
+        "paired_minutes": list(ARCH_PAIRED_MINUTES),
+    }
+    (out_dir / "run_info.json").write_text(json.dumps(run_info, indent=2))
+    click.echo(
+        f"Served model: {selection['served']} "
+        f"({experiments[selection['served']]}); written to {out_dir}"
+    )
 
 
 @cli.command("test-flat")

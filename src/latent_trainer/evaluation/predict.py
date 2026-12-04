@@ -64,6 +64,7 @@ def predict_ticks(
     seed: int = 0,
     batch_size: int = EVAL_BATCH_SIZE,
     bf16: bool = True,
+    drop_tail_frac: float | None = None,
 ) -> pd.DataFrame:
     """
     Run the model once over every game of a split and keep every tick.
@@ -90,6 +91,10 @@ def predict_ticks(
         Games per batch, by default 32.
     bf16 : bool
         Run under bf16 autocast on CUDA, as training did, by default True.
+    drop_tail_frac : float | None
+        Tail share to drop instead of the checkpoint's, so models trained
+        with different tails are scored on the same ticks; None keeps the
+        checkpoint's.
 
     Returns
     -------
@@ -100,7 +105,7 @@ def predict_ticks(
         tick), ``n_ticks`` (the game's ticks), ``logit`` and ``p_win`` (from
         ``mu``), and per draw ``k`` ``logit_s{k}``.
     """
-    dataset, loader = _loader(model, split, None, batch_size)
+    dataset, loader = _loader(model, split, None, batch_size, drop_tail_frac)
     vae = cast(suEventGuidedVAE, model.model)
     generator = torch.Generator(device=device).manual_seed(seed)
     autocast = autocast_context(device, bf16)
@@ -174,6 +179,7 @@ def reconstruction_profile(
     device: torch.device,
     batch_size: int = EVAL_BATCH_SIZE,
     bf16: bool = True,
+    drop_tail_frac: float | None = None,
 ) -> pd.DataFrame:
     """
     Squared reconstruction error per channel and game minute (whole game, ``mu``).
@@ -193,6 +199,8 @@ def reconstruction_profile(
         Games per batch, by default 64.
     bf16 : bool
         Run under bf16 autocast on CUDA, by default True.
+    drop_tail_frac : float | None
+        Tail share to drop instead of the checkpoint's; None keeps it.
 
     Returns
     -------
@@ -201,7 +209,7 @@ def reconstruction_profile(
         observed player-slices of that minute); the mean error is
         ``sq_sum / n``.
     """
-    _, loader = _loader(model, split, None, batch_size)
+    _, loader = _loader(model, split, None, batch_size, drop_tail_frac)
     vae = cast(suEventGuidedVAE, model.model)
     channels = vae.transform.output_names
     sq_sum: torch.Tensor | None = None
@@ -267,6 +275,7 @@ def _loader(
     split: EventSplit,
     crop_s: float | None,
     batch_size: int,
+    drop_tail_frac: float | None = None,
 ) -> tuple[EventSequenceDataset, DataLoader]:
     """
     Build the dataset and loader with the checkpoint's data settings.
@@ -281,6 +290,8 @@ def _loader(
         Fixed cutoff in game seconds; None is the whole game minus the tail.
     batch_size : int
         Games per batch.
+    drop_tail_frac : float | None
+        Tail share overriding the checkpoint's, by default None.
 
     Returns
     -------
@@ -291,7 +302,9 @@ def _loader(
     dataset = EventSequenceDataset(
         split,
         slice_ticks=data_config["slice_ticks"],
-        drop_tail_frac=data_config["drop_tail_frac"],
+        drop_tail_frac=(
+            data_config["drop_tail_frac"] if drop_tail_frac is None else drop_tail_frac
+        ),
         crop=crop_s,
     )
     loader = DataLoader(

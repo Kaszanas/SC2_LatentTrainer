@@ -11,6 +11,10 @@ so every evaluation command reads it like the baseline.
   cross-player attention (comparison only: its latent describes the pair).
 * Secondary (3 seeds): D adversary also on ``mu``, T15 a 15% tail, Tc
   training games cut at the loser's measured collapse.
+
+``servable`` says whether a row may replace the served model: J may not,
+because its latent mixes in the opponent, so own-latent traversal is no
+longer the player's own change.
 """
 
 from __future__ import annotations
@@ -25,48 +29,56 @@ ABLATIONS: dict[str, dict] = {
         "params": {"level1_mode": "stats_only"},
         "config": {},
         "seeds": 5,
+        "servable": True,
     },
     "A2": {
         "label": "time and matchup in the level-1 query",
         "params": {"level1_mode": "query_context"},
         "config": {},
         "seeds": 5,
+        "servable": True,
     },
     "A3": {
         "label": "several learned pooling queries",
         "params": {"level1_mode": "seeds"},
         "config": {},
         "seeds": 5,
+        "servable": True,
     },
     "A4": {
         "label": "self-attention within the tick",
         "params": {"level1_mode": "contextual"},
         "config": {},
         "seeds": 5,
+        "servable": True,
     },
     "J": {
         "label": "cross-player attention (comparison only)",
         "params": {"joint": True},
         "config": {},
         "seeds": 5,
+        "servable": False,
     },
     "D": {
         "label": "adversary also on mu",
         "params": {"adversary_on_mu": True},
         "config": {},
         "seeds": 3,
+        "servable": True,
     },
     "T15": {
         "label": "15% tail",
         "params": {},
         "config": {"drop_tail_frac": 0.15},
         "seeds": 3,
+        "servable": True,
     },
     "Tc": {
         "label": "training games cut at the loser's collapse",
         "params": {},
         "config": {"tail_mode": "collapse"},
         "seeds": 3,
+        "servable": True,
     },
 }
 
