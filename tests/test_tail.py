@@ -93,3 +93,15 @@ def test_tail_summary_compares_with_the_ten_percent_rule():
     assert row["share_collapsed"] == 2 / 3
     assert row["covered_by_10pct"] == 0.5
     assert row["intact_removed_p50"] == 20.0
+
+
+def test_collapse_tail_slices_measure_the_loser():
+    """Player 0 lost and collapsed for two ticks; the winner's dip is ignored."""
+    from latent_trainer.evaluation.tail import collapse_tail_slices
+
+    split = _supply_split([50, 100, 90, 70, 40], [50, 100, 75, 100, 100])
+    split.labels = torch.tensor([0])  # player 1 won, so player 0 lost
+    assert collapse_tail_slices(split, ["foodUsed"]).tolist() == [2]
+    assert collapse_tail_slices(split, ["foodUsed"], slice_ticks=4).tolist() == [1]
+    split.labels = torch.tensor([1])  # now player 1 lost, and did not collapse
+    assert collapse_tail_slices(split, ["foodUsed"]).tolist() == [0]

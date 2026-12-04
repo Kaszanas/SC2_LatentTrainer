@@ -155,6 +155,16 @@ class LitEventGuidedVAE(GuidedAdversarialModule):
         warm-up, by default 0.
     forecast_weight : float
         Weight of the next-tick forecast loss, by default 1.0.
+    level1_mode : str
+        Within-tick design (``suEventGuidedVAE.level1_mode``), by default
+        ``"query"``.
+    joint : bool
+        Cross-player attention at level 2 (``suEventGuidedVAE.joint``), by
+        default False.
+    adversary_on_mu : bool
+        The adversary also reads the noise-free latent ``mu``, not only
+        samples, so the free dims are cleared of outcome information where the
+        downstream analyses read them, by default False.
     data_config : dict | None
         Dataset settings to record with the model (``slice_ticks``,
         ``drop_tail_frac``, ``max_events_per_slice``), by default None.
@@ -195,6 +205,9 @@ class LitEventGuidedVAE(GuidedAdversarialModule):
         kl_beta: float = 1.0,
         kl_warmup_steps: int = 0,
         forecast_weight: float = 1.0,
+        level1_mode: str = "query",
+        joint: bool = False,
+        adversary_on_mu: bool = False,
         data_config: dict | None = None,
         objective_weights: dict[str, float] | None = None,
     ) -> None:
@@ -217,6 +230,7 @@ class LitEventGuidedVAE(GuidedAdversarialModule):
         self.kl_beta = kl_beta
         self.kl_warmup_steps = kl_warmup_steps
         self.forecast_weight = forecast_weight
+        self.adversary_on_mu = adversary_on_mu
         self.automatic_optimization = False
 
         self.model = suEventGuidedVAE(
@@ -233,6 +247,8 @@ class LitEventGuidedVAE(GuidedAdversarialModule):
             supervised_dim=supervised_dim,
             decoder_width=decoder_width,
             decoder_layers=decoder_layers,
+            level1_mode=level1_mode,
+            joint=joint,
         )
         self.adversarial_classifier = PairHead(latent_dim - supervised_dim)
         # Training batches seen, for the KL warm-up; a buffer so it is checkpointed.
@@ -518,3 +534,25 @@ class LitEventGuidedVAE(GuidedAdversarialModule):
         mu, logvar = self.model.encode(inputs)
         z = self.model.reparameterize(mu, logvar)
         return z[inputs["row_game"], :, inputs["row_tick"]]
+
+    def _adversary_latents(self, inputs: dict) -> list[torch.Tensor]:
+        """
+        Return the latents the adversary reads: samples, and ``mu`` if enabled.
+
+        Parameters
+        ----------
+        inputs : dict
+            Output of :meth:`_unpack`.
+
+        Returns
+        -------
+        list[torch.Tensor]
+            One or two ``[N, 2, latent_dim]`` tensors over the same rows, so
+            each keeps the rows' per-game weights.
+        """
+        if not self.adversary_on_mu:
+            return [self._sample_z(inputs)]
+        mu, logvar = self.model.encode(inputs)
+        z = self.model.reparameterize(mu, logvar)
+        rows = (inputs["row_game"], slice(None), inputs["row_tick"])
+        return [z[rows], mu[rows]]

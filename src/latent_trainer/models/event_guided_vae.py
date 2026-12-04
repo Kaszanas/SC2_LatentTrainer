@@ -47,6 +47,16 @@ from latent_trainer.features.perception_action_cycle import GAME_LOOPS_PER_SECON
 
 N_PREFIX_TOKENS = 2  # own race, opponent race
 N_RECON_PAST = 4  # earlier ticks reconstructed from each tick's latent
+# Level-1 designs compared by ablation; "query" is the published model:
+LEVEL1_MODES: tuple[str, ...] = (
+    "query",
+    "stats_only",
+    "query_context",
+    "seeds",
+    "contextual",
+)
+N_POOL_SEEDS = 4  # learned pooling queries of the "seeds" mode
+N_CONTEXT_LAYERS = 1  # within-tick self-attention layers of "contextual"
 
 
 def sinusoidal_time(
@@ -293,12 +303,23 @@ class suEventGuidedVAE(nn.Module):
         Hidden layers of the decoder MLP, by default 3.
     n_time_features : int
         Sine/cosine pairs encoding the decoder's query time, by default 16.
+    level1_mode : str
+        How a tick's events become its token (:data:`LEVEL1_MODES`), by default
+        ``"query"``: the tick's stats query its events (the published model).
+        ``"stats_only"`` drops events; ``"query_context"`` adds game time and
+        the matchup to the query; ``"seeds"`` pools with several learned
+        queries; ``"contextual"`` lets the stats and events attend to each
+        other within the tick first.
+    joint : bool
+        Add causal cross-player attention to level 2 (tick ``t`` of a player
+        attends to the opponent's ticks ``<= t``), by default False. The
+        latent then describes the pair, not the player alone.
 
     Raises
     ------
     ValueError
-        If ``supervised_dim`` is not in ``(0, latent_dim)`` or ``n_heads`` does
-        not divide ``d_model``.
+        If ``supervised_dim`` is not in ``(0, latent_dim)``, ``n_heads`` does
+        not divide ``d_model`` or ``level1_mode`` is unknown.
     """
 
     def __init__(
@@ -317,6 +338,8 @@ class suEventGuidedVAE(nn.Module):
         decoder_width: int = 256,
         decoder_layers: int = 3,
         n_time_features: int = 16,
+        level1_mode: str = "query",
+        joint: bool = False,
     ) -> None:
         super().__init__()
         if not 0 < supervised_dim < latent_dim:
@@ -326,11 +349,15 @@ class suEventGuidedVAE(nn.Module):
             )
         if d_model % n_heads:
             raise ValueError(f"n_heads={n_heads} must divide d_model={d_model}")
+        if level1_mode not in LEVEL1_MODES:
+            raise ValueError(f"level1_mode must be one of {LEVEL1_MODES}")
 
         self.latent_dim = latent_dim
         self.supervised_dim = supervised_dim
         self.d_model = d_model
         self.n_time_features = n_time_features
+        self.level1_mode = level1_mode
+        self.joint = joint
 
         self.transform = ChannelTransform(channel_names)
         n_channels = self.transform.n_out
@@ -346,22 +373,35 @@ class suEventGuidedVAE(nn.Module):
         )
         self.count_proj = nn.Linear(1, d_model)
         self.slice_norm = nn.LayerNorm(d_model)
+        # Variants only (the default creates none, so its checkpoints load):
+        if level1_mode == "seeds":
+            self.pool_seeds = nn.Parameter(torch.zeros(1, N_POOL_SEEDS, d_model))
+            nn.init.normal_(self.pool_seeds, std=0.02)
+        if level1_mode == "contextual":
+            self.event_context = nn.TransformerEncoder(
+                self._layer(d_model, n_heads, ffn_mult, dropout),
+                N_CONTEXT_LAYERS,
+                enable_nested_tensor=False,
+            )
 
         # Level 2: race tokens, then slices with their game time (causal).
         self.race_emb = nn.Embedding(n_races, d_model)
         self.role_emb = nn.Embedding(2, d_model)  # 0 = own race, 1 = opponent
-        layer = nn.TransformerEncoderLayer(
-            d_model,
-            n_heads,
-            dim_feedforward=d_model * ffn_mult,
-            dropout=dropout,
-            activation="gelu",
-            batch_first=True,
-            norm_first=True,
-        )
         self.encoder = nn.TransformerEncoder(
-            layer, n_layers, enable_nested_tensor=False
+            self._layer(d_model, n_heads, ffn_mult, dropout),
+            n_layers,
+            enable_nested_tensor=False,
         )
+        if joint:
+            self.cross_attn = nn.ModuleList(
+                nn.MultiheadAttention(
+                    d_model, n_heads, dropout=dropout, batch_first=True
+                )
+                for _ in range(n_layers)
+            )
+            self.cross_norm = nn.ModuleList(
+                nn.LayerNorm(d_model) for _ in range(n_layers)
+            )
         self.out_norm = nn.LayerNorm(d_model)
         self.to_latent = nn.Linear(d_model, 2 * latent_dim)
 
@@ -377,6 +417,39 @@ class suEventGuidedVAE(nn.Module):
         self.decoder = nn.Sequential(*blocks)
 
         self.outcome_head = PairHead(supervised_dim)
+
+    @staticmethod
+    def _layer(
+        d_model: int, n_heads: int, ffn_mult: int, dropout: float
+    ) -> nn.TransformerEncoderLayer:
+        """
+        Return one pre-norm GELU transformer layer.
+
+        Parameters
+        ----------
+        d_model : int
+            Model width.
+        n_heads : int
+            Attention heads.
+        ffn_mult : int
+            Feed-forward width as a multiple of ``d_model``.
+        dropout : float
+            Dropout.
+
+        Returns
+        -------
+        nn.TransformerEncoderLayer
+            The layer (batch first).
+        """
+        return nn.TransformerEncoderLayer(
+            d_model,
+            n_heads,
+            dim_feedforward=d_model * ffn_mult,
+            dropout=dropout,
+            activation="gelu",
+            batch_first=True,
+            norm_first=True,
+        )
 
     def compile_submodules(self) -> None:
         """
@@ -414,6 +487,23 @@ class suEventGuidedVAE(nn.Module):
         )
         stat_tok = self.stat_proj(slice_stats)  # [B, 2, S, d]
         batch_size, n_players, n_slices, width = stat_tok.shape
+        if self.level1_mode == "stats_only":
+            tokens = self.slice_norm(stat_tok)
+            return tokens * batch["slice_mask"].unsqueeze(-1).to(tokens.dtype), (
+                slice_stats
+            )
+        query_tok = stat_tok
+        if self.level1_mode == "query_context":
+            # The query also knows when it is and who plays whom:
+            seconds = batch["slice_loops"].float() / GAME_LOOPS_PER_SECOND
+            matchup = (
+                self.race_emb(batch["race"])
+                + self.role_emb.weight[0]
+                + self.race_emb(batch["race"].flip(1))
+                + self.role_emb.weight[1]
+            )
+            context = sinusoidal_time(seconds, width) + matchup.unsqueeze(2)
+            query_tok = stat_tok + context.to(stat_tok.dtype)
 
         # Event tokens:
         evt_tok = self.type_emb(batch["evt_type"]) + self.unit_emb(batch["evt_unit"])
@@ -449,7 +539,7 @@ class suEventGuidedVAE(nn.Module):
         valid_index = batch.get("slice_valid_index")
         if valid_index is None:
             valid_index = batch["slice_mask"].reshape(-1).nonzero()[:, 0]
-        query = stat_tok.reshape(-1, width).index_select(0, valid_index).unsqueeze(1)
+        query = query_tok.reshape(-1, width).index_select(0, valid_index).unsqueeze(1)
         keys = grouped.reshape(-1, k, width).index_select(0, valid_index)  # [Nv, K, d]
         n_valid = keys.shape[0]
         keys = torch.cat([self.no_event.expand(n_valid, 1, width), keys], dim=1)
@@ -461,9 +551,22 @@ class suEventGuidedVAE(nn.Module):
             ],
             dim=1,
         )
-        attended, _ = self.slice_attn(
-            query, keys, keys, key_padding_mask=padding, need_weights=False
-        )
+        if self.level1_mode == "seeds":
+            # Several learned queries (each with the stats), then their mean:
+            queries = query + self.pool_seeds.to(query.dtype)
+            attended, _ = self.slice_attn(
+                queries, keys, keys, key_padding_mask=padding, need_weights=False
+            )
+            attended = attended.mean(dim=1, keepdim=True)
+        elif self.level1_mode == "contextual":
+            # Stats and events attend to each other; the stats position is kept:
+            sequence = torch.cat([query, keys], dim=1)
+            mask = torch.cat([padding[:, :1], padding], dim=1)
+            attended = self.event_context(sequence, src_key_padding_mask=mask)[:, :1]
+        else:
+            attended, _ = self.slice_attn(
+                query, keys, keys, key_padding_mask=padding, need_weights=False
+            )
         count = batch["evt_count"].reshape(-1).index_select(0, valid_index)
         count = torch.log1p(count.float()).unsqueeze(-1)
         slice_vec = self.slice_norm(
@@ -548,15 +651,67 @@ class suEventGuidedVAE(nn.Module):
             dim=2,
         ).reshape(batch_size * n_players, N_PREFIX_TOKENS + n_slices)
 
-        hidden = self.encoder(
-            sequence,
-            mask=causal_mask(n_slices, tokens.device),
-            src_key_padding_mask=padding,
-        )
+        mask = causal_mask(n_slices, tokens.device)
+        if self.joint:
+            hidden = self._joint_layers(sequence, mask, padding, batch_size)
+        else:
+            hidden = self.encoder(sequence, mask=mask, src_key_padding_mask=padding)
         stats = self.to_latent(self.out_norm(hidden[:, N_PREFIX_TOKENS:]))
         stats = stats.reshape(batch_size, n_players, n_slices, 2 * self.latent_dim)
         mu, logvar = stats.split(self.latent_dim, dim=-1)
         return mu, torch.clamp(logvar, min=-20, max=2), slice_stats
+
+    def _joint_layers(
+        self,
+        sequence: torch.Tensor,
+        mask: torch.Tensor,
+        padding: torch.Tensor,
+        batch_size: int,
+    ) -> torch.Tensor:
+        """
+        Run level 2 with causal cross-player attention after every layer.
+
+        Each player's position ``i`` attends to the opponent's positions
+        ``<= i`` (the same causal mask), so a tick never sees the opponent's
+        later ticks. Both players share the weights, so swapping them swaps
+        the outputs.
+
+        Parameters
+        ----------
+        sequence : torch.Tensor
+            ``[B * 2, P + S, d]``, players interleaved per game.
+        mask : torch.Tensor
+            :func:`causal_mask`.
+        padding : torch.Tensor
+            ``[B * 2, P + S]`` key padding.
+        batch_size : int
+            Games ``B``.
+
+        Returns
+        -------
+        torch.Tensor
+            ``[B * 2, P + S, d]``.
+        """
+        hidden = sequence
+        length, width = sequence.shape[1], sequence.shape[2]
+        other_padding = padding.reshape(batch_size, 2, length).flip(1)
+        other_padding = other_padding.reshape(batch_size * 2, length)
+        for layer, cross, norm in zip(
+            self.encoder.layers, self.cross_attn, self.cross_norm, strict=True
+        ):
+            hidden = layer(hidden, src_mask=mask, src_key_padding_mask=padding)
+            other = hidden.reshape(batch_size, 2, length, width).flip(1)
+            other = norm(other.reshape(batch_size * 2, length, width))
+            attended, _ = cross(
+                norm(hidden),
+                other,
+                other,
+                attn_mask=mask,
+                key_padding_mask=other_padding,
+                need_weights=False,
+            )
+            hidden = hidden + attended
+        return hidden
 
     def encode(self, batch: dict) -> tuple[torch.Tensor, torch.Tensor]:
         """

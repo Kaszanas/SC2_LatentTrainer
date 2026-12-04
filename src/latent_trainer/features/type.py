@@ -423,12 +423,17 @@ class EventSequenceDataset(Dataset):
         fixed cutoff in game seconds, used to check that a cut game gives the
         same outputs; replays whose horizon ends before it are excluded (see
         ``n_excluded``), by default None.
+    tail_slices : torch.Tensor | None
+        Per replay, the slices to drop from the end instead of the
+        ``drop_tail_frac`` share (e.g. the loser's measured collapse); at
+        least one slice is always kept, by default None.
 
     Raises
     ------
     ValueError
-        If ``slice_ticks < 1``, ``drop_tail_frac`` is outside ``[0, 1)`` or
-        ``crop`` is neither None nor a positive number.
+        If ``slice_ticks < 1``, ``drop_tail_frac`` is outside ``[0, 1)``,
+        ``crop`` is neither None nor a positive number, or ``tail_slices``
+        does not have one entry per replay.
     """
 
     def __init__(
@@ -437,6 +442,7 @@ class EventSequenceDataset(Dataset):
         slice_ticks: int = 1,
         drop_tail_frac: float = 0.1,
         crop: None | float = None,
+        tail_slices: torch.Tensor | None = None,
     ) -> None:
         if slice_ticks < 1:
             raise ValueError(f"slice_ticks must be >= 1, got {slice_ticks}")
@@ -454,6 +460,11 @@ class EventSequenceDataset(Dataset):
         self.crop = crop
 
         n_replays = len(split.labels)
+        if tail_slices is not None and len(tail_slices) != n_replays:
+            raise ValueError(
+                f"tail_slices has {len(tail_slices)} entries, expected {n_replays}"
+            )
+        self.tail_slices = tail_slices
         self.keep_slices = torch.empty(n_replays, dtype=torch.long)
         self.horizon_loops = torch.empty(n_replays, dtype=torch.long)
         for replay in range(n_replays):
@@ -510,7 +521,10 @@ class EventSequenceDataset(Dataset):
                 n_slices.append(int(split.stat_tick[end - 1]) // self.slice_ticks + 1)
             else:
                 n_slices.append(0)
-        keep = math.ceil(min(n_slices) * (1.0 - self.drop_tail_frac))
+        if self.tail_slices is None:
+            keep = math.ceil(min(n_slices) * (1.0 - self.drop_tail_frac))
+        else:
+            keep = max(min(n_slices) - int(self.tail_slices[replay]), 1)
 
         horizons = []
         for stream_index in (2 * replay, 2 * replay + 1):

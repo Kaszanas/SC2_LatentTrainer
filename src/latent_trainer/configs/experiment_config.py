@@ -67,6 +67,11 @@ class ExperimentConfig:
     drop_tail_frac : float
         Event model: share of each game's slices dropped from the end, by
         default 0.1.
+    tail_mode : str
+        Event model, training games only: ``"frac"`` drops ``drop_tail_frac``;
+        ``"collapse"`` drops each game's measured loser collapse instead
+        (validation and evaluation keep ``drop_tail_frac``), by default
+        ``"frac"``.
     kl_warmup_epochs : float
         Event model: epochs over which the KL weight ramps up, by default 2.0.
     precision : str
@@ -165,6 +170,7 @@ class ExperimentConfig:
     # Event model data settings (fixed during the search):
     slice_ticks: int = 1
     drop_tail_frac: float = 0.1
+    tail_mode: str = "frac"
     kl_warmup_epochs: float = 2.0
     precision: str = "bf16-mixed"
     num_workers: int = 0

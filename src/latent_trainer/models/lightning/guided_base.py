@@ -123,6 +123,23 @@ class GuidedAdversarialModule(pl.LightningModule):
         """
         raise NotImplementedError
 
+    def _adversary_latents(self, inputs: Any) -> list[torch.Tensor]:
+        """
+        Return the latents the adversary reads (sampled, by default).
+
+        Parameters
+        ----------
+        inputs : Any
+            Model inputs from :meth:`_unpack`.
+
+        Returns
+        -------
+        list[torch.Tensor]
+            Latents over the same rows as the labels; the adversary's losses
+            are averaged over the list.
+        """
+        return [self._sample_z(inputs)]
+
     # Shared helpers:
     @staticmethod
     def _prepare_label(label: torch.Tensor) -> torch.Tensor:
@@ -239,12 +256,15 @@ class GuidedAdversarialModule(pl.LightningModule):
 
         # Step 2: Adversarial classifier
         optimizer_classification.zero_grad()
-        z = self._sample_z(inputs).detach()
-        cls1 = self.adversarial_classifier(self._slice_free_dims(z))
+        latents = [z.detach() for z in self._adversary_latents(inputs)]
+        logits = [
+            self.adversarial_classifier(self._slice_free_dims(z)) for z in latents
+        ]
         adversarial_classification_loss = (
-            self._outcome_loss(cls1, label) * self.classification_weight
+            torch.stack([self._outcome_loss(cls1, label) for cls1 in logits]).mean()
+            * self.classification_weight
         )
-        adversarial_classification_accuracy = self._accuracy(cls1, label)
+        adversarial_classification_accuracy = self._accuracy(logits[0], label)
 
         self.log(
             "train_adv_cls_loss",
@@ -266,10 +286,20 @@ class GuidedAdversarialModule(pl.LightningModule):
 
         # Step 3: Adversarial (VAE fools the classifier)
         optimizer_adversarial.zero_grad()
-        z = self._sample_z(inputs)
-        cls2 = self.adversarial_classifier(self._slice_free_dims(z))
         label_half = torch.empty_like(label).fill_(0.5)
-        adv_loss = self._outcome_loss(cls2, label_half) * self.classification_weight
+        latents = self._adversary_latents(inputs)
+        adv_loss = (
+            torch.stack(
+                [
+                    self._outcome_loss(
+                        self.adversarial_classifier(self._slice_free_dims(z)),
+                        label_half,
+                    )
+                    for z in latents
+                ]
+            ).mean()
+            * self.classification_weight
+        )
 
         self.log("train_adv_loss", adv_loss, prog_bar=True, on_step=True, on_epoch=True)
         self.manual_backward(adv_loss)

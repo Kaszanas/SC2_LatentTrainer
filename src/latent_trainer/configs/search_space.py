@@ -196,6 +196,14 @@ EVENT_MODEL_KEYS: tuple[str, ...] = (
     "kl_beta",
 )
 EVENT_DATA_KEYS: tuple[str, ...] = ("batch_size", "max_events_per_slice")
+# Encoder design choices compared by ablation (never searched). The defaults
+# are the model every earlier run trained, so configs without these keys keep
+# their meaning (valid level-1 modes: models.event_guided_vae.LEVEL1_MODES):
+EVENT_ARCH_DEFAULTS: dict[str, object] = {
+    "level1_mode": "query",
+    "joint": False,
+    "adversary_on_mu": False,
+}
 
 
 def get_event_guided_vae_search_space(trial: optuna.Trial) -> dict:

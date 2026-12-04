@@ -41,7 +41,8 @@ from latent_trainer.hyperparameter_search.guided_vae import (
     run_guided_vae_final,
     run_guided_vae_hyperparameter_search,
 )
-from latent_trainer.settings import DEFAULT_MLFLOW_URI, LOGGING_FORMAT, SEED
+from latent_trainer.models.ablations import ABLATIONS, ablation_name, prepare_ablation
+from latent_trainer.settings import DEFAULT_MLFLOW_URI, LOGGING_FORMAT, OUTPUT_DIR, SEED
 from latent_trainer.tracking.mlflow_utils import log_best_trial, setup_mlflow
 
 logger = logging.getLogger(__name__)
@@ -206,6 +207,16 @@ logger = logging.getLogger(__name__)
     help="event_guided_vae: compile the model with torch.compile (needs Triton).",
 )
 @click.option(
+    "--ablation",
+    type=click.Choice(sorted(ABLATIONS)),
+    default=None,
+    help=(
+        "event_guided_vae: train one ablation row with the final stage, on the "
+        "confirmed config of --experiment_name (the baseline), as experiment "
+        "<baseline>_<row>; --final_seeds defaults to the row's seeds."
+    ),
+)
+@click.option(
     "--max_input_dim",
     type=int,
     default=None,
@@ -242,6 +253,7 @@ def main(
     resume: bool,
     num_workers: int | None,
     compile_model: bool,
+    ablation: str | None,
     max_input_dim: int | None,
 ) -> None:
     """
@@ -296,6 +308,9 @@ def main(
         Event pipeline: DataLoader workers for training batches.
     compile_model : bool
         Event pipeline: compile the model with ``torch.compile``.
+    ablation : str | None
+        Event pipeline: ablation row trained with the final stage on the
+        baseline's confirmed config (``models.ablations.ABLATIONS``).
     max_input_dim : int | None
         Keep only the first N feature columns (guided_vae best and final).
 
@@ -325,6 +340,21 @@ def main(
             else "cached_dataset_rich_sc2egset.pt"
         )
 
+    row_config: dict = {}
+    if ablation is not None:
+        if pipeline != "event_guided_vae":
+            raise click.BadParameter("--ablation is for event_guided_vae")
+        if sweep or confirm:
+            raise click.BadParameter("--ablation runs the final stage only")
+        base = experiment_name
+        experiment_name = ablation_name(base, ablation)
+        prepare_ablation(
+            OUTPUT_DIR / "hpo" / base, OUTPUT_DIR / "hpo" / experiment_name, ablation
+        )
+        row_config = dict(ABLATIONS[ablation]["config"])
+        final_seeds = final_seeds or ABLATIONS[ablation]["seeds"]
+        final = True
+
     overrides = {
         "guided_vae_epochs": max_epochs,
         "search_max_epochs": search_max_epochs,
@@ -335,6 +365,7 @@ def main(
         "num_workers": num_workers,
         "compile_model": compile_model or None,
         "resume": resume or None,
+        **row_config,
     }
     config = ExperimentConfig(
         **{key: value for key, value in overrides.items() if value is not None},

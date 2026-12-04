@@ -443,3 +443,42 @@ def collapse_signals(
                 }
             )
     return pd.DataFrame(out)
+
+
+# Collapse rule used to cut training games (supply below 80% of its peak):
+COLLAPSE_THRESHOLD = 0.8
+
+
+def collapse_tail_slices(
+    split: EventSplit, channel_names: list[str], slice_ticks: int = 1
+) -> np.ndarray:
+    """
+    Return, per game, the slices of the loser's final supply collapse.
+
+    The same measure as ``tail-check`` (``foodUsed`` below 80% of its peak
+    over the last 5 min, :func:`collapse_tail`), in slices, for cutting
+    training games at the collapse instead of a fixed share.
+
+    Parameters
+    ----------
+    split : EventSplit
+        Raw cache split (labels say who lost).
+    channel_names : list[str]
+        Raw stat channel names (to find ``foodUsed``).
+    slice_ticks : int
+        Ticks per slice, by default 1.
+
+    Returns
+    -------
+    np.ndarray
+        ``[n_games]`` int; 0 where the loser did not collapse or there is no
+        measure.
+    """
+    games = pair_games(split)
+    loser = np.where(games.won0, 1, 0)
+    seconds = collapse_tail(
+        split, games, loser, channel_names.index("foodUsed"), COLLAPSE_THRESHOLD
+    )
+    tick_s = TICK_INTERVAL_LOOPS / GAME_LOOPS_PER_SECOND
+    ticks = np.rint(np.nan_to_num(seconds, nan=0.0) / tick_s).astype(np.int64)
+    return -(-ticks // slice_ticks)

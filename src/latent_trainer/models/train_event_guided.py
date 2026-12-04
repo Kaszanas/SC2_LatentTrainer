@@ -21,7 +21,7 @@ from lightning.pytorch.callbacks import Callback, EarlyStopping, ModelCheckpoint
 from torch.utils.data import DataLoader, Dataset, Subset
 
 from latent_trainer.configs.experiment_config import ExperimentConfig
-from latent_trainer.configs.search_space import EVENT_MODEL_KEYS
+from latent_trainer.configs.search_space import EVENT_ARCH_DEFAULTS, EVENT_MODEL_KEYS
 from latent_trainer.features.data_utils import collate_event_sequences
 from latent_trainer.features.type import EventDataBundle, EventSequenceDataset
 from latent_trainer.models.lightning.lit_event_guided_vae import LitEventGuidedVAE
@@ -153,7 +153,23 @@ def make_loaders(
         "slice_ticks": config.slice_ticks,
         "drop_tail_frac": config.drop_tail_frac,
     }
-    train_set: Dataset = EventSequenceDataset(bundle.train, crop=None, **common)
+    tail_slices = None
+    if config.tail_mode == "collapse":
+        # Training games end at the loser's collapse; validation keeps the share:
+        from latent_trainer.evaluation.tail import collapse_tail_slices
+
+        tail_slices = torch.as_tensor(
+            collapse_tail_slices(
+                bundle.train, list(bundle.stat_channel_names), config.slice_ticks
+            )
+        )
+    elif config.tail_mode != "frac":
+        raise ValueError(
+            f"tail_mode must be 'frac' or 'collapse', got {config.tail_mode}"
+        )
+    train_set: Dataset = EventSequenceDataset(
+        bundle.train, crop=None, tail_slices=tail_slices, **common
+    )
     if train_indices is not None:
         train_set = Subset(train_set, train_indices)
     # Workers only for training: they prepare the next batch while the GPU
@@ -211,10 +227,15 @@ def build_model(
         event_type_names=bundle.event_type_names,
         race_names=bundle.race_names,
         **{key: params[key] for key in EVENT_MODEL_KEYS},
+        **{
+            key: params.get(key, default)
+            for key, default in EVENT_ARCH_DEFAULTS.items()
+        },
         kl_warmup_steps=int(steps_per_epoch * config.kl_warmup_epochs),
         data_config={
             "slice_ticks": config.slice_ticks,
             "drop_tail_frac": config.drop_tail_frac,
+            "tail_mode": config.tail_mode,
             "max_events_per_slice": params["max_events_per_slice"],
             "batch_size": params["batch_size"],
         },
