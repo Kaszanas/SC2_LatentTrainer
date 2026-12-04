@@ -63,6 +63,16 @@ from latent_trainer.evaluation.report import (
     build_report,
     last_ticks,
 )
+from latent_trainer.evaluation.split_data import (
+    check_training_data,
+    frozen_dir,
+    guard,
+    load_split,
+    ood_context,
+    read_predictions,
+    split_dir,
+    split_options,
+)
 from latent_trainer.evaluation.strata import per_seed
 from latent_trainer.evaluation.wpa import win_curves
 from latent_trainer.evaluation.wpa_report import build_wpa_report
@@ -95,21 +105,23 @@ KEEP_COLUMNS = [
 ]
 
 
-def _test_dir(results: Path) -> Path:
+def _test_dir(results: Path, split: str = "test") -> Path:
     """
-    Return the test evaluation directory of an experiment.
+    Return the held-out evaluation directory of an experiment.
 
     Parameters
     ----------
     results : Path
         ``final_results.json`` of the experiment.
+    split : str
+        ``test`` or ``ood``, by default "test".
 
     Returns
     -------
     Path
-        ``output/eval/<experiment>/test``.
+        ``output/eval/<experiment>/<split>``.
     """
-    return OUTPUT_DIR / "eval" / results.parent.name / "test"
+    return OUTPUT_DIR / "eval" / results.parent.name / split
 
 
 def _log_test_runs(client: MlflowClient, runs: list[dict], long: pd.DataFrame) -> None:
@@ -186,19 +198,7 @@ def _check_data(
     click.ClickException
         If the cache or the manifest differ from training.
     """
-    best = json.loads((results.parent / "best_config.json").read_text())
-    expected = best["cache_sha256"]
-    actual = file_sha256(cache)
-    if actual != expected:
-        raise click.ClickException(
-            f"{cache} has sha256 {actual[:12]}, training used {expected[:12]}"
-        )
-    manifest_hash = SplitManifest.load(splits).sha256()
-    if bundle.splits_sha256 != manifest_hash:
-        raise click.ClickException(
-            f"cache split hash {bundle.splits_sha256[:12]} "
-            f"!= {splits} {manifest_hash[:12]}"
-        )
+    check_training_data(results, cache, splits, bundle)
 
 
 @click.group()
@@ -332,14 +332,24 @@ def crosscheck(
 )
 @click.option(
     "--metadata",
-    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    type=click.Path(dir_okay=False, path_type=Path),
     default=OUTPUT_DIR / "eda" / "replay_metadata.parquet",
     show_default=True,
-    help="EDA replay metadata (player identities and game length).",
+    help="EDA replay metadata (player identities and game length; test only).",
 )
 @click.option("--cohort_min", type=float, default=DEFAULT_COHORT_MIN, show_default=True)
 @click.option("--n_boot", type=int, default=2000, show_default=True)
 @click.option("--no_mlflow", is_flag=True, help="Do not log test_eval runs.")
+@click.option(
+    "--split",
+    type=click.Choice(["test", "ood"]),
+    default="test",
+    show_default=True,
+    help="Held-out games: the test split or the amateur shards (ood).",
+)
+@click.option(
+    "--ood_parts", type=int, multiple=True, help="Amateur shards (default: all)."
+)
 @click.option("--force", is_flag=True, help="Overwrite an existing test evaluation.")
 def test(
     results: Path,
@@ -349,10 +359,15 @@ def test(
     cohort_min: float,
     n_boot: int,
     no_mlflow: bool,
+    split: str,
+    ood_parts: tuple[int, ...],
     force: bool,
 ) -> None:
     """
-    Evaluate every final model on the test split once, then write the report.
+    Evaluate every final model on held-out games once, then write the report.
+
+    ``test`` is the test split of the main cache; ``ood`` the amateur shards
+    (no player context, no MLflow runs).
 
     Parameters
     ----------
@@ -370,6 +385,10 @@ def test(
         Bootstrap replicates.
     no_mlflow : bool
         Skip the MLflow ``test_eval`` runs.
+    split : str
+        ``test`` or ``ood``.
+    ood_parts : tuple[int, ...]
+        Amateur shards; empty uses all.
     force : bool
         Overwrite an existing evaluation.
 
@@ -378,18 +397,23 @@ def test(
     click.ClickException
         If the test split was already evaluated and ``force`` is not set.
     """
-    out_dir = _test_dir(results)
+    out_dir = _test_dir(results, split)
     predictions_path = out_dir / "predictions.parquet"
     if predictions_path.exists() and not force:
         raise click.ClickException(
-            f"{predictions_path} exists: the test split is evaluated once. "
+            f"{predictions_path} exists: the {split} split is evaluated once. "
             "Use the report command to rebuild tables, or --force to redo."
         )
 
-    bundle = load_event_cache(cache)
-    _check_data(results, cache, splits, bundle)
-    manifest = SplitManifest.load(splits)
-    context = game_context("test", bundle, manifest, pd.read_parquet(metadata))
+    data = load_split(results, cache, splits, split, ood_parts)
+    bundle = data.reference
+    if split == "ood":
+        context = ood_context(data.data, data.ids, bundle.race_names)
+    else:
+        if not metadata.exists():
+            raise click.ClickException(f"{metadata} missing; run the EDA first.")
+        manifest = SplitManifest.load(splits)
+        context = game_context("test", bundle, manifest, pd.read_parquet(metadata))
     info = json.loads(results.read_text())
     runs = info["runs"]
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -397,12 +421,12 @@ def test(
     frames, profiles = [], []
     for run in runs:
         model = load_event_model(run["checkpoint"], device)
-        ticks = predict_ticks(model, bundle.test, bundle.split_ids["test"], device)
+        ticks = predict_ticks(model, data.data, data.ids, device)
         frames.append(ticks[KEEP_COLUMNS].assign(seed=run["seed"]))
         profiles.append(
-            reconstruction_profile(model, bundle.test, device).assign(seed=run["seed"])
+            reconstruction_profile(model, data.data, device).assign(seed=run["seed"])
         )
-        logger.info("seed %d: test split evaluated", run["seed"])
+        logger.info("seed %d: %s evaluated", run["seed"], split)
         del model
         if device.type == "cuda":
             torch.cuda.empty_cache()
@@ -423,19 +447,21 @@ def test(
         "git_dirty": provenance["prov_git_dirty"],
         "cache_sha256": provenance["prov_cache_sha256"],
         "splits_sha256": bundle.splits_sha256,
+        "split": split,
+        "sources": data.sources,
         "served_seed": info["served"]["seed"],
         "runs": runs,
         "cohort_min": cohort_min,
         "n_test_games": len(context),
     }
     (out_dir / "run_info.json").write_text(json.dumps(run_info, indent=2))
-    if not no_mlflow:
+    if not no_mlflow and split == "test":
         _log_test_runs(MlflowClient(DEFAULT_MLFLOW_URI), runs, long)
 
     build_report(
         long, profile, context, info["served"]["seed"], out_dir, cohort_min, n_boot
     )
-    click.echo(f"Test evaluation written to {out_dir}")
+    click.echo(f"{split} evaluation written to {out_dir}")
 
 
 @cli.command()
@@ -1319,10 +1345,13 @@ def _min_crop_s(results: Path, seed: int) -> float:
 )
 @click.option(
     "--split",
-    type=click.Choice(["val"]),
+    type=click.Choice(["val", "test", "ood"]),
     default="val",
     show_default=True,
-    help="Validation only: thresholds and the moment definition are chosen here.",
+    help="Games: thresholds and the moment rule are chosen on val only.",
+)
+@click.option(
+    "--ood_parts", type=int, multiple=True, help="Amateur shards (default: all)."
 )
 @click.option("--seed", "seeds", type=int, multiple=True, help="Seeds to run.")
 @click.option("--all_seeds", is_flag=True, help="Run every seed (default: served).")
@@ -1340,6 +1369,7 @@ def wpa(
     cache: Path,
     splits: Path,
     split: str,
+    ood_parts: tuple[int, ...],
     seeds: tuple[int, ...],
     all_seeds: bool,
     n_games: int | None,
@@ -1358,7 +1388,9 @@ def wpa(
     splits : Path
         Split manifest of the cache.
     split : str
-        Split to run (validation only).
+        ``val``, ``test`` or ``ood``.
+    ood_parts : tuple[int, ...]
+        Amateur shards; empty uses all.
     seeds : tuple[int, ...]
         Seeds to run; empty runs the served seed.
     all_seeds : bool
@@ -1388,10 +1420,10 @@ def wpa(
     if served not in {run["seed"] for run in runs}:
         raise click.ClickException(f"the served seed {served} must be among the seeds")
 
-    bundle = load_event_cache(cache)
-    _check_data(results, cache, splits, bundle)
+    data = load_split(results, cache, splits, split, ood_parts)
+    bundle = data.reference
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    evaluated = getattr(bundle, split)
+    evaluated = data.data
     games = (
         None if n_games is None else list(range(min(n_games, len(evaluated.labels))))
     )
@@ -1411,7 +1443,7 @@ def wpa(
         frame = win_curves(
             model,
             evaluated,
-            bundle.split_ids[split],
+            data.ids,
             device,
             games=games,
             batch_games=batch_games,
@@ -1436,6 +1468,7 @@ def wpa(
         "git_dirty": provenance["prov_git_dirty"],
         "cache_sha256": provenance["prov_cache_sha256"],
         "split": split,
+        "sources": data.sources,
         "served_seed": served,
         "seeds": [run["seed"] for run in runs],
         "n_games": int(curves["game"].nunique()),
@@ -1480,6 +1513,96 @@ def wpa_report(results: Path, split: str) -> None:
     click.echo(f"Curve report rebuilt in {out_dir}")
 
 
+def _apply_calibration(
+    experiment_dir: Path,
+    splits: Path,
+    seed: int,
+    split: str,
+    n_boot: int,
+    force: bool,
+) -> None:
+    """
+    Check the validation temperature on held-out ticks (nothing is refitted).
+
+    Parameters
+    ----------
+    experiment_dir : Path
+        ``output/eval/<experiment>``.
+    splits : Path
+        Split manifest (series ids of the test games).
+    seed : int
+        Model seed; must be the seed the temperature was fitted for.
+    split : str
+        ``test`` or ``ood``.
+    n_boot : int
+        Bootstrap replicates of the intervals.
+    force : bool
+        Overwrite an existing output.
+
+    Raises
+    ------
+    click.ClickException
+        If the validation temperature is missing or was fitted on another seed.
+    """
+    from latent_trainer.analysis.eda.style import apply_style, save_figure
+    from latent_trainer.evaluation.calibration import (
+        calibration_table,
+        plot_calibration,
+        reliability_table,
+    )
+
+    out_dir = split_dir(experiment_dir, "calibration", split)
+    guard(out_dir, split, force)
+    temperature_path = frozen_dir(experiment_dir, "calibration") / "temperature.json"
+    if not temperature_path.exists():
+        raise click.ClickException(f"{temperature_path} missing; calibrate val first.")
+    frozen = json.loads(temperature_path.read_text())
+    if int(frozen["seed"]) != seed:
+        raise click.ClickException(
+            f"the temperature was fitted for seed {frozen['seed']}, not {seed}"
+        )
+    temperature = float(frozen["temperature"])
+    ticks = read_predictions(experiment_dir, split, seed)
+    if split == "ood":
+        ticks["series"] = ticks["replay_id"]
+    else:
+        manifest = SplitManifest.load(splits)
+        series_of = {
+            ref.replay_id: ref.series or ref.replay_id for ref in manifest.refs(split)
+        }
+        ticks["series"] = ticks["replay_id"].map(series_of)
+    ticks["logit_cal"] = ticks["logit"] / temperature
+
+    tables, figures = out_dir / "tables", out_dir / "figures"
+    tables.mkdir(parents=True, exist_ok=True)
+    table = calibration_table(ticks, n_boot=n_boot)
+    table.to_csv(tables / "calibration.csv", index=False)
+    reliability = reliability_table(ticks)
+    reliability.to_csv(tables / "reliability.csv", index=False)
+    apply_style()
+    save_figure(plot_calibration(table, reliability), figures, "calibration")
+    (out_dir / "run_info.json").write_text(
+        json.dumps(
+            {
+                "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "split": split,
+                "seed": seed,
+                "temperature": temperature,
+                "temperature_from": str(temperature_path),
+                "n_games": int(ticks["replay_id"].nunique()),
+                "n_ticks": len(ticks),
+            },
+            indent=2,
+        )
+    )
+    shown = table[table["scope"] != "minute"]
+    shown = pd.concat([shown, table[table["minute"].isin([2, 5, 10, 15, 20])]])
+    columns = ["scope", "minute", "n_games", "ece_raw", "ece_cal", "ece_cal_lo"]
+    click.echo(f"Validation temperature {temperature:.3f} applied to {split}")
+    click.echo(shown[columns + ["ece_cal_hi"]].round(3).to_string(index=False))
+    click.echo(f"\nDone. Outputs in {out_dir}/")
+
+
 @cli.command()
 @click.option(
     "--results",
@@ -1496,13 +1619,24 @@ def wpa_report(results: Path, split: str) -> None:
 @click.option("--seed", type=int, default=None, help="Model seed; default served.")
 @click.option("--n_folds", type=int, default=5, show_default=True)
 @click.option("--n_boot", type=int, default=1000, show_default=True)
+@split_options
 def calibrate(
-    results: Path, splits: Path, seed: int | None, n_folds: int, n_boot: int
+    results: Path,
+    splits: Path,
+    seed: int | None,
+    n_folds: int,
+    n_boot: int,
+    split: str,
+    ood_parts: tuple[int, ...],
+    force: bool,
 ) -> None:
     """
-    Fit and check the temperature of the per-tick win probability (val only).
+    Fit the temperature of the per-tick win probability on val; check it anywhere.
 
-    Reads the validation ticks written by ``crosscheck``; no model is run.
+    Validation reads the ticks written by ``crosscheck`` and fits the
+    temperature (cross-fitted scores for its own check). Test and ``ood``
+    read the ticks of ``test --split`` and apply the validation temperature
+    unchanged. No model is run.
 
     Parameters
     ----------
@@ -1516,12 +1650,18 @@ def calibrate(
         Folds of series for the cross-fitted scores.
     n_boot : int
         Bootstrap replicates of the intervals.
+    split : str
+        ``val`` fits; ``test`` and ``ood`` apply the validation temperature.
+    ood_parts : tuple[int, ...]
+        Unused (the ticks are already saved); kept for a uniform interface.
+    force : bool
+        Overwrite a test or ``ood`` output.
 
     Raises
     ------
     click.ClickException
-        If the validation ticks are missing or the manifest differs from
-        training.
+        If the ticks or the validation temperature are missing, or the
+        manifest differs from training.
     """
     from latent_trainer.analysis.eda.style import apply_style, save_figure
     from latent_trainer.evaluation.calibration import (
@@ -1535,6 +1675,9 @@ def calibrate(
     info = json.loads(results.read_text())
     seed = info["served"]["seed"] if seed is None else seed
     experiment_dir = OUTPUT_DIR / "eval" / results.parent.name
+    if split != "val":
+        _apply_calibration(experiment_dir, splits, seed, split, n_boot, force)
+        return
     ticks_path = experiment_dir / "val" / f"s{seed}" / "ticks.parquet"
     if not ticks_path.exists():
         raise click.ClickException(f"{ticks_path} missing; run crosscheck first.")
@@ -1618,11 +1761,21 @@ def calibrate(
     show_default=True,
     help="Other deltas summarised (comma-separated).",
 )
-def moments(results: Path, delta: float, sensitivity: str) -> None:
+@split_options
+def moments(
+    results: Path,
+    delta: float,
+    sensitivity: str,
+    split: str,
+    ood_parts: tuple[int, ...],
+    force: bool,
+) -> None:
     """
-    Find the moments where validation games turned (no model is run).
+    Find the moments where games turned (no model is run).
 
-    Reads the saved curves (``wpa``) and the temperature (``calibrate``).
+    Reads the saved curves (``wpa --split``) and the validation temperature.
+    On validation the tolerance is the quiet-tick noise floor of its curves;
+    test and ``ood`` reuse the validation rule unchanged.
 
     Parameters
     ----------
@@ -1632,11 +1785,18 @@ def moments(results: Path, delta: float, sensitivity: str) -> None:
         Smallest change of the smoothed win probability that is a moment.
     sensitivity : str
         Other deltas whose summaries are written next to the main one.
+    split : str
+        ``val``, ``test`` or ``ood``.
+    ood_parts : tuple[int, ...]
+        Unused (the curves are already saved); kept for a uniform interface.
+    force : bool
+        Overwrite a test or ``ood`` output.
 
     Raises
     ------
     click.ClickException
-        If the curves or the temperature are missing.
+        If the curves, the temperature or (held-out) the validation rule are
+        missing.
     """
     from latent_trainer.analysis.eda.style import apply_style, save_figure
     from latent_trainer.evaluation.moments import (
@@ -1651,8 +1811,10 @@ def moments(results: Path, delta: float, sensitivity: str) -> None:
     from latent_trainer.evaluation.wpa_report import noise_floor
 
     experiment_dir = OUTPUT_DIR / "eval" / results.parent.name
-    wpa_dir = experiment_dir / "wpa_val"
-    temperature_path = experiment_dir / "calibration_val" / "temperature.json"
+    out_dir = split_dir(experiment_dir, "moments", split)
+    guard(out_dir, split, force)
+    wpa_dir = split_dir(experiment_dir, "wpa", split)
+    temperature_path = frozen_dir(experiment_dir, "calibration") / "temperature.json"
     for path in (wpa_dir / "curves.parquet", temperature_path):
         if not path.exists():
             raise click.ClickException(f"{path} missing; run wpa and calibrate first.")
@@ -1665,13 +1827,18 @@ def moments(results: Path, delta: float, sensitivity: str) -> None:
 
     # Turning points need a reversal above the quiet-tick noise (90th percentile):
     served_steps = kept_steps(curves[curves["seed"] == served], temperature)
-    floor = noise_floor(served_steps)
-    tolerance = float(
-        floor.loc[floor["group"] == "no events, no losses", "q90"].iloc[0]
-    )
+    if split == "val":
+        floor = noise_floor(served_steps)
+        tolerance = float(
+            floor.loc[floor["group"] == "no events, no losses", "q90"].iloc[0]
+        )
+    else:
+        frozen = frozen_dir(experiment_dir, "moments") / "run_info.json"
+        if not frozen.exists():
+            raise click.ClickException(f"{frozen} missing; run moments on val first.")
+        tolerance = float(json.loads(frozen.read_text())["rule"]["tolerance"])
     n_games = int(curves["game"].nunique())
 
-    out_dir = experiment_dir / "moments_val"
     tables, figures = out_dir / "tables", out_dir / "figures"
     tables.mkdir(parents=True, exist_ok=True)
     rows, main = [], pd.DataFrame()
@@ -1711,6 +1878,7 @@ def moments(results: Path, delta: float, sensitivity: str) -> None:
             {
                 "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
                 "results": str(results),
+                "split": split,
                 "served_seed": served,
                 "seeds": sorted(int(s) for s in curves["seed"].unique()),
                 "temperature": temperature,

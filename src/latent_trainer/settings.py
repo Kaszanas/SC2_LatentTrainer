@@ -21,11 +21,13 @@ DEFAULT_MLFLOW_URI : str
         uv run python -m latent_trainer --mlflow-uri http://localhost:5000
 """
 
+import os
 from pathlib import Path
 
 LOGGING_FORMAT = "%(asctime)s [%(levelname)s] %(name)s:%(lineno)d: %(message)s"
 
-OUTPUT_DIR = Path("./output").resolve()
+# Output root: LATENT_TRAINER_OUTPUT redirects every output (smoke runs, dry runs).
+OUTPUT_DIR = Path(os.environ.get("LATENT_TRAINER_OUTPUT", "./output")).resolve()
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 CHECKPOINTS_DIR = OUTPUT_DIR / "checkpoints"

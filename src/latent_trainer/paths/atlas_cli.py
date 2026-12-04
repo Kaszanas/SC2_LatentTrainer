@@ -80,11 +80,14 @@ def _latents_dir(results: Path) -> Path:
 @click.option(
     "--split",
     "splits",
-    type=click.Choice(["val", "train"]),
+    type=click.Choice(["val", "train", "test", "ood"]),
     multiple=True,
     default=("val", "train"),
     show_default=True,
-    help="Splits to export (test is never exported).",
+    help="Splits to export; test and ood once, for their held-out runs.",
+)
+@click.option(
+    "--ood_parts", type=int, multiple=True, help="Amateur shards (default: all)."
 )
 @click.option("--seed", type=int, default=None, help="Model seed (default: served).")
 @click.option("--batch_size", type=int, default=32, show_default=True)
@@ -93,12 +96,15 @@ def cmd_export_latents(
     results: Path,
     cache: Path,
     splits: tuple[str, ...],
+    ood_parts: tuple[int, ...],
     seed: int | None,
     batch_size: int,
     force: bool,
 ) -> None:
     """
     Export both players' latents at every tick of every game of a split.
+
+    ``ood`` reads the amateur shards built on this cache's vocabulary.
 
     Parameters
     ----------
@@ -108,6 +114,8 @@ def cmd_export_latents(
         ``events`` cache the model was trained on.
     splits : tuple[str, ...]
         Splits to export.
+    ood_parts : tuple[int, ...]
+        Amateur shards for ``ood``; empty uses all.
     seed : int | None
         Model seed; None is the served seed.
     batch_size : int
@@ -122,6 +130,7 @@ def cmd_export_latents(
         export exists and ``force`` is not set.
     """
     from latent_trainer.evaluation.predict import load_event_model
+    from latent_trainer.evaluation.split_data import load_ood, ood_paths
     from latent_trainer.features.data_utils import load_event_cache
     from latent_trainer.paths.latents import encode_ticks
     from latent_trainer.tracking.mlflow_utils import file_sha256, run_provenance
@@ -148,14 +157,15 @@ def cmd_export_latents(
 
     for split, stem in stems.items():
         start = time.time()
+        sources = [str(cache)]
+        if split == "ood":
+            paths = ood_paths(ood_parts)
+            data, ids = load_ood(paths, cache_sha)
+            sources = [str(path) for path in paths]
+        else:
+            data, ids = getattr(bundle, split), bundle.split_ids[split]
         click.echo(f"Encoding {split} ...")
-        latents = encode_ticks(
-            model,
-            getattr(bundle, split),
-            bundle.split_ids[split],
-            device,
-            batch_size=batch_size,
-        )
+        latents = encode_ticks(model, data, ids, device, batch_size=batch_size)
         latents.save(
             stem,
             {
@@ -165,6 +175,7 @@ def cmd_export_latents(
                 "seed": seed,
                 "split": split,
                 "cache": str(cache),
+                "sources": sources,
                 "cache_sha256": cache_sha,
                 "splits_sha256": bundle.splits_sha256,
                 "git_commit": provenance["prov_git_commit"],

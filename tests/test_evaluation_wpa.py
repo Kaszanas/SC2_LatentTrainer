@@ -227,15 +227,15 @@ def test_report_builds_from_saved_curves(run, tmp_path):
     assert set(agreement["scale"]) == {"prob", "logit"}
 
 
-def test_cli_refuses_the_test_split(tmp_path):
-    """The curves are for validation only."""
+def test_cli_refuses_the_train_split(tmp_path):
+    """Curves are for analysed games (val, test, ood), never the training split."""
     results = tmp_path / "final_results.json"
     results.write_text("{}")
     outcome = CliRunner().invoke(
-        cli, ["wpa", "--results", str(results), "--split", "test"]
+        cli, ["wpa", "--results", str(results), "--split", "train"]
     )
     assert outcome.exit_code == 2
-    assert "test" in outcome.output
+    assert "train" in outcome.output
 
 
 def test_in_distribution_drops_changes_from_untrained_prefixes():
