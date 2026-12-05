@@ -575,6 +575,7 @@ from latent_trainer.paths.compare.cli import (  # noqa: E402
     cmd_compare_event,
     cmd_compare_moments,
     cmd_replot,
+    cmd_strategies_5seed,
     cmd_tune,
     cmd_tune_event,
 )
@@ -582,6 +583,7 @@ from latent_trainer.paths.compare.cli import (  # noqa: E402
 cli.add_command(cmd_compare)
 cli.add_command(cmd_compare_event)
 cli.add_command(cmd_compare_moments)
+cli.add_command(cmd_strategies_5seed)
 cli.add_command(cmd_tune_event)
 cli.add_command(cmd_tune)
 cli.add_command(cmd_compare_datasets)

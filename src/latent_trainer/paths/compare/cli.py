@@ -13,7 +13,11 @@ import pandas as pd
 import pytorch_lightning as pl
 import torch
 
-from latent_trainer.evaluation.split_data import split_options
+from latent_trainer.evaluation.split_data import (
+    SPLITS,
+    final_checkpoint,
+    split_options,
+)
 from latent_trainer.paths.compare.aggregate import jaccard_between_methods, summarise
 from latent_trainer.paths.compare.cross_dataset import (
     build_cross_dataset,
@@ -27,6 +31,14 @@ from latent_trainer.paths.compare.orchestrator import (
 )
 from latent_trainer.paths.compare.plots import render_all
 from latent_trainer.paths.compare.results import DEFAULT_METHOD_SPECS, MethodSpec
+from latent_trainer.paths.compare.seeds import (
+    check_flow_seed,
+    check_paired,
+    check_same_settings,
+    combine_seeds,
+    seed_metrics,
+    seed_run_dir,
+)
 from latent_trainer.paths.compare.tune import (
     apply_config,
     load_config,
@@ -330,7 +342,10 @@ EVENT_METHODS = "linear_centroid,linear_nearest,optimal_transport,gradient_ascen
 
 
 def _with_flow(
-    method_specs: list[MethodSpec], flow_checkpoint: Path | None
+    method_specs: list[MethodSpec],
+    flow_checkpoint: Path | None,
+    results: Path,
+    model_seed: int,
 ) -> tuple[list[MethodSpec], object | None]:
     """
     Load a championship flow and make sure ``neural_flow`` is among the methods.
@@ -342,6 +357,10 @@ def _with_flow(
     flow_checkpoint : Path | None
         Flow checkpoint; None leaves the methods unchanged (without
         ``neural_flow``, which needs a flow).
+    results : Path
+        ``final_results.json`` of the model that runs the paths.
+    model_seed : int
+        Seed of that model; the flow must have been trained on its latents.
 
     Returns
     -------
@@ -355,6 +374,7 @@ def _with_flow(
         if skipped:
             print(f"Skipping {skipped} (no --flow_checkpoint).")
         return [s for s in method_specs if not s.requires_flow_checkpoint], None
+    check_flow_seed(flow_checkpoint, results, model_seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     flow = LitOTFlowMatching.load_from_checkpoint(flow_checkpoint, map_location=device)
     flow.eval()
@@ -446,6 +466,13 @@ def _run_table(report) -> pd.DataFrame:
     help="Championship flow (train-flow-event); adds neural_flow to the methods.",
 )
 @click.option(
+    "--model_seed",
+    type=int,
+    default=None,
+    help="Final model that runs the paths (default: served); others write to "
+    "<output>_s<seed>.",
+)
+@click.option(
     "--splits",
     type=click.Path(exists=True, dir_okay=False, path_type=Path),
     default=DATA_DIR / "splits.json",
@@ -464,6 +491,7 @@ def cmd_compare_event(
     config: Path | None,
     output_dir: Path | None,
     flow_checkpoint: Path | None,
+    model_seed: int | None,
     splits: Path,
     split: str,
     ood_parts: tuple[int, ...],
@@ -501,6 +529,9 @@ def cmd_compare_event(
         Output directory.
     flow_checkpoint : Path | None
         Championship flow checkpoint.
+    model_seed : int | None
+        Seed of the final model that runs the paths; None is the served seed.
+        Other seeds write to ``<output_dir>_s<seed>`` on the same samples.
     splits : Path
         Split manifest.
     split : str
@@ -515,18 +546,24 @@ def cmd_compare_event(
 
     pl.seed_everything(seed)
     info = json.loads(results.read_text())
-    checkpoint = Path(info["served"]["checkpoint"])
+    served = int(info["served"]["seed"])
+    model_seed, checkpoint = final_checkpoint(results, model_seed)
     experiment = results.parent.name
-    output_dir = output_dir or (
-        split_dir(OUTPUT_DIR / "eval" / experiment, "paths", split)
-        / f"{anchor_min:g}min"
+    output_dir = seed_run_dir(
+        output_dir
+        or split_dir(OUTPUT_DIR / "eval" / experiment, "paths", split)
+        / f"{anchor_min:g}min",
+        model_seed,
+        served,
     )
     guard(output_dir, split, force)
     data = load_split(results, cache, splits, split, ood_parts)
     output_dir.mkdir(parents=True, exist_ok=True)
 
     method_specs = _parse_methods(methods)
-    method_specs, flow_model = _with_flow(method_specs, flow_checkpoint)
+    method_specs, flow_model = _with_flow(
+        method_specs, flow_checkpoint, results, model_seed
+    )
     if config is not None:
         method_specs = apply_config(method_specs, load_config(config))
     print(f"Methods: {[s.name for s in method_specs]}")
@@ -558,7 +595,8 @@ def cmd_compare_event(
             {
                 "results": str(results),
                 "checkpoint": str(checkpoint),
-                "served_seed": info["served"]["seed"],
+                "served_seed": served,
+                "model_seed": model_seed,
                 "cache": str(cache),
                 "split": split,
                 "sources": data.sources,
@@ -645,6 +683,13 @@ def cmd_compare_event(
     help="Championship flow (train-flow-event); adds neural_flow to the methods.",
 )
 @click.option(
+    "--model_seed",
+    type=int,
+    default=None,
+    help="Final model that runs the paths (default: served); others write to "
+    "<output>_s<seed>.",
+)
+@click.option(
     "--keep_tuning",
     is_flag=True,
     default=False,
@@ -670,6 +715,7 @@ def cmd_compare_moments(
     config: Path | None,
     output_dir: Path | None,
     flow_checkpoint: Path | None,
+    model_seed: int | None,
     keep_tuning: bool,
     splits: Path,
     split: str,
@@ -713,6 +759,9 @@ def cmd_compare_moments(
         Output directory.
     flow_checkpoint : Path | None
         Championship flow checkpoint.
+    model_seed : int | None
+        Seed of the final model that runs the paths; None is the served seed.
+        Other seeds write to ``<output_dir>_s<seed>`` on the same samples.
     keep_tuning : bool
         Keep the moments ``tune-event`` tuned on; they are dropped after the
         draw by default (validation only), so a draw without them is unchanged.
@@ -745,19 +794,24 @@ def cmd_compare_moments(
     pl.seed_everything(seed)
     info = json.loads(results.read_text())
     served = int(info["served"]["seed"])
-    checkpoint = Path(info["served"]["checkpoint"])
+    model_seed, checkpoint = final_checkpoint(results, model_seed)
     experiment_dir = OUTPUT_DIR / "eval" / results.parent.name
-    latents_stem = experiment_dir / "latents" / f"train_s{served}"
+    latents_stem = experiment_dir / "latents" / f"train_s{model_seed}"
     if not latents_stem.with_suffix(".json").exists():
         raise click.ClickException(
-            f"{latents_stem}.json missing; run export-latents first."
+            f"{latents_stem}.json missing; run export-latents --seed {model_seed} "
+            "first."
         )
-    output_dir = output_dir or (
-        split_dir(experiment_dir, "paths", split) / f"moments_{anchor}"
+    output_dir = seed_run_dir(
+        output_dir or split_dir(experiment_dir, "paths", split) / f"moments_{anchor}",
+        model_seed,
+        served,
     )
     guard(output_dir, split, force)
     method_specs = _parse_methods(methods)
-    method_specs, flow_model = _with_flow(method_specs, flow_checkpoint)
+    method_specs, flow_model = _with_flow(
+        method_specs, flow_checkpoint, results, model_seed
+    )
     if config is not None:
         method_specs = apply_config(method_specs, load_config(config))
 
@@ -816,6 +870,7 @@ def cmd_compare_moments(
                 "results": str(results),
                 "checkpoint": str(checkpoint),
                 "served_seed": served,
+                "model_seed": model_seed,
                 "cache": str(cache),
                 "split": split,
                 "sources": data.sources,
@@ -995,7 +1050,9 @@ def cmd_tune_event(
             )
     output_dir = output_dir or experiment_dir / "tune_val"
     output_dir.mkdir(parents=True, exist_ok=True)
-    method_specs, flow_model = _with_flow(_parse_methods(methods), flow_checkpoint)
+    method_specs, flow_model = _with_flow(
+        _parse_methods(methods), flow_checkpoint, results, served
+    )
 
     moments = tuning_moments(
         pd.read_parquet(moments_path),
@@ -1232,3 +1289,108 @@ def _print_summary(stats) -> None:
             f"  {s.display_name:<24} {s.success_rate:>7.1%}  {cond:>7}  {sd_adj:>8}  "
             f"{ca:>15}  {pw_s:>13}  {pw_e:>11}  {s.p_win_gain_mean:>+10.3f}  {s.auc_mean:>8.3f}"
         )
+
+
+# strategies-5seed
+@click.command("strategies-5seed")
+@click.option(
+    "--results",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=OUTPUT_DIR / "hpo" / "event_v1" / "final_results.json",
+    show_default=True,
+    help="final_results.json of the event model; every final seed is read.",
+)
+@click.option(
+    "--run",
+    "run_name",
+    type=str,
+    required=True,
+    help="The served seed's run folder under paths_<split>/, e.g. 5min or "
+    "moments_end; the other seeds' runs are <run>_s<seed>.",
+)
+@click.option("--split", type=click.Choice(SPLITS), default="val", show_default=True)
+@click.option(
+    "--force", is_flag=True, default=False, help="Overwrite a test or ood output."
+)
+def cmd_strategies_5seed(results: Path, run_name: str, split: str, force: bool) -> None:
+    """
+    Combine one path run over every final model seed.
+
+    Each seed's ``compare-event`` or ``compare-moments`` run (``--model_seed``)
+    must use the same settings and samples, so the seeds are compared on
+    identical inputs. Writes ``per_seed.csv`` (one row per seed and method)
+    and ``strategies_5seed.csv`` (mean and std over the seeds) to
+    ``paths_<split>/<run>_5seed/``.
+
+    Parameters
+    ----------
+    results : Path
+        ``final_results.json`` of the event model.
+    run_name : str
+        The served seed's run folder.
+    split : str
+        ``val``, ``test`` or ``ood``.
+    force : bool
+        Overwrite a test or ``ood`` output.
+
+    Raises
+    ------
+    click.ClickException
+        If a seed's run is missing, or the runs differ in settings or samples.
+    """
+    from latent_trainer.evaluation.split_data import guard, split_dir
+
+    info = json.loads(results.read_text())
+    served = int(info["served"]["seed"])
+    seeds = sorted(int(run["seed"]) for run in info["runs"])
+    paths_dir = split_dir(OUTPUT_DIR / "eval" / results.parent.name, "paths", split)
+    folders = {seed: seed_run_dir(paths_dir / run_name, seed, served) for seed in seeds}
+    missing = [
+        f"seed {seed}: {folder}"
+        for seed, folder in folders.items()
+        if not (folder / "runs.csv").exists()
+    ]
+    if missing:
+        raise click.ClickException(
+            "runs missing (compare-* --model_seed <seed>):\n  " + "\n  ".join(missing)
+        )
+    out_dir = paths_dir / f"{run_name}_5seed"
+    guard(out_dir, split, force)
+    check_same_settings(
+        {s: json.loads((f / "run_info.json").read_text()) for s, f in folders.items()},
+        served,
+    )
+    check_paired({s: pd.read_csv(f / "samples.csv") for s, f in folders.items()})
+    per_seed = pd.concat(
+        [
+            seed_metrics(pd.read_csv(folder / "runs.csv")).assign(model_seed=seed)
+            for seed, folder in folders.items()
+        ],
+        ignore_index=True,
+    )
+    table = combine_seeds(per_seed)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    per_seed.to_csv(out_dir / "per_seed.csv", index=False)
+    table.to_csv(out_dir / "strategies_5seed.csv", index=False)
+    (out_dir / "run_info.json").write_text(
+        json.dumps(
+            {
+                "results": str(results),
+                "split": split,
+                "run": run_name,
+                "served_seed": served,
+                "seeds": seeds,
+                "runs": {str(s): str(f) for s, f in folders.items()},
+            },
+            indent=2,
+        )
+    )
+    print(f"{run_name} ({split}), {len(seeds)} model seeds, mean +- std:")
+    for row in table.itertuples(index=False):
+        print(
+            f"  {row.method:>18}: gain {row.gain_mean:+.3f} +- {row.gain_std:.3f}  "
+            f"positive {row.positive_mean:.2f}  "
+            f"kNN change {row.knn_change_mean:+.3f} +- {row.knn_change_std:.3f}  "
+            f"features {row.features_changed_mean:.1f}"
+        )
+    print(f"Done. Tables in {out_dir}/")

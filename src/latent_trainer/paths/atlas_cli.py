@@ -10,40 +10,11 @@ import click
 import numpy as np
 import torch
 
-from latent_trainer.evaluation.split_data import split_options
+from latent_trainer.evaluation.split_data import final_checkpoint, split_options
 from latent_trainer.settings import DATA_DIR, OUTPUT_DIR
 
 DEFAULT_RESULTS = OUTPUT_DIR / "hpo" / "event_v1" / "final_results.json"
 DEFAULT_MINUTES = "1,2,3,5,8,10,12"
-
-
-def _checkpoint(results: Path, seed: int | None) -> tuple[int, Path]:
-    """
-    Return the seed and checkpoint of one final model.
-
-    Parameters
-    ----------
-    results : Path
-        ``final_results.json`` of the experiment.
-    seed : int | None
-        Seed of the model; None is the served seed.
-
-    Returns
-    -------
-    tuple[int, Path]
-        Seed and checkpoint path.
-
-    Raises
-    ------
-    click.ClickException
-        If no final model has that seed.
-    """
-    info = json.loads(results.read_text())
-    seed = info["served"]["seed"] if seed is None else seed
-    for run in info["runs"]:
-        if run["seed"] == seed:
-            return seed, Path(run["checkpoint"])
-    raise click.ClickException(f"no final model with seed {seed} in {results}")
 
 
 def _latents_dir(results: Path) -> Path:
@@ -136,7 +107,7 @@ def cmd_export_latents(
     from latent_trainer.paths.latents import encode_ticks
     from latent_trainer.tracking.mlflow_utils import file_sha256, run_provenance
 
-    seed, checkpoint = _checkpoint(results, seed)
+    seed, checkpoint = final_checkpoint(results, seed)
     out_dir = _latents_dir(results)
     stems = {split: out_dir / f"{split}_s{seed}" for split in splits}
     existing = [s for s in stems.values() if s.with_suffix(".json").exists()]
@@ -320,7 +291,7 @@ def cmd_atlas(
     )
     from latent_trainer.paths.latents import TickLatents
 
-    seed, _ = _checkpoint(results, seed)
+    seed, _ = final_checkpoint(results, seed)
     stems = {
         split: _latents_dir(results) / f"{split}_s{seed}" for split in ("train", "val")
     }
@@ -534,7 +505,7 @@ def cmd_train_flow_event(
     from latent_trainer.paths.latents import TickLatents
     from latent_trainer.settings import CHECKPOINTS_DIR
 
-    seed, _ = _checkpoint(results, seed)
+    seed, _ = final_checkpoint(results, seed)
     stems = {
         split: _latents_dir(results) / f"{split}_s{seed}" for split in ("train", "val")
     }
@@ -721,7 +692,7 @@ def cmd_moment_neighbours(
         top_differences,
     )
 
-    seed_model, _ = _checkpoint(results, None)
+    seed_model, _ = final_checkpoint(results, None)
     experiment_dir = OUTPUT_DIR / "eval" / results.parent.name
     out_dir = split_dir(experiment_dir, "neighbours", split, tag)
     guard(out_dir, split, force)

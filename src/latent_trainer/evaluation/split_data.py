@@ -89,6 +89,35 @@ def frozen_dir(experiment_dir: Path, name: str) -> Path:
     return split_dir(experiment_dir, name, "val")
 
 
+def final_checkpoint(results: Path, seed: int | None) -> tuple[int, Path]:
+    """
+    Return the seed and checkpoint of one final model.
+
+    Parameters
+    ----------
+    results : Path
+        ``final_results.json`` of the experiment.
+    seed : int | None
+        Seed of the model; None is the served seed.
+
+    Returns
+    -------
+    tuple[int, Path]
+        Seed and checkpoint path.
+
+    Raises
+    ------
+    click.ClickException
+        If no final model has that seed.
+    """
+    info = json.loads(results.read_text())
+    seed = int(info["served"]["seed"]) if seed is None else seed
+    for run in info["runs"]:
+        if int(run["seed"]) == seed:
+            return seed, Path(run["checkpoint"])
+    raise click.ClickException(f"no final model with seed {seed} in {results}")
+
+
 def predictions_path(experiment_dir: Path, split: str, seed: int) -> Path:
     """
     Return where one seed's per-tick predictions of a split are saved.
