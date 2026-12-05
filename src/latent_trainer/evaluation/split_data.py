@@ -348,6 +348,30 @@ def load_ood(
     return merge_splits(splits), ids
 
 
+def training_cache_sha(results: Path) -> str:
+    """
+    Return the sha256 of the cache the final models were trained on.
+
+    ``final_results.json`` records it; runs written before it did fall back
+    to ``best_config.json`` (the search's cache, the same file for them).
+
+    Parameters
+    ----------
+    results : Path
+        ``final_results.json``.
+
+    Returns
+    -------
+    str
+        The cache's sha256.
+    """
+    final = json.loads(results.read_text())
+    if "cache_sha256" in final:
+        return str(final["cache_sha256"])
+    best = json.loads((results.parent / "best_config.json").read_text())
+    return str(best["cache_sha256"])
+
+
 def check_training_data(
     results: Path, cache: Path, splits: Path, bundle: EventDataBundle
 ) -> str:
@@ -357,8 +381,7 @@ def check_training_data(
     Parameters
     ----------
     results : Path
-        ``final_results.json``; its sibling ``best_config.json`` holds the
-        training cache's hash.
+        ``final_results.json`` (see :func:`training_cache_sha`).
     cache : Path
         Main events cache.
     splits : Path
@@ -376,8 +399,7 @@ def check_training_data(
     click.ClickException
         If the cache or the manifest differ from training.
     """
-    best = json.loads((results.parent / "best_config.json").read_text())
-    expected = best["cache_sha256"]
+    expected = training_cache_sha(results)
     actual = file_sha256(cache)
     if actual != expected:
         raise click.ClickException(

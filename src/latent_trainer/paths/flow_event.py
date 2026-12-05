@@ -205,6 +205,11 @@ class BucketBatches(IterableDataset):
         self.fixed = fixed
         self.epoch = 0
         self.buckets = buckets(states, min_bucket)
+        if not self.buckets:
+            raise ValueError(
+                f"no (time, matchup) bucket has {min_bucket} losers and "
+                f"{min_bucket} winners among {len(states.z)} states; too few games"
+            )
         self.keys = list(self.buckets)
         sizes = np.array([len(self.buckets[k][0]) for k in self.keys], dtype=float)
         self.weights = sizes / sizes.sum()

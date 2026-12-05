@@ -10,7 +10,11 @@ import click
 import numpy as np
 import torch
 
-from latent_trainer.evaluation.split_data import final_checkpoint, split_options
+from latent_trainer.evaluation.split_data import (
+    final_checkpoint,
+    split_options,
+    training_cache_sha,
+)
 from latent_trainer.settings import DATA_DIR, OUTPUT_DIR
 
 DEFAULT_RESULTS = OUTPUT_DIR / "hpo" / "event_v1" / "final_results.json"
@@ -116,11 +120,10 @@ def cmd_export_latents(
 
     click.echo("Checking the cache against training ...")
     cache_sha = file_sha256(cache)
-    best = json.loads((results.parent / "best_config.json").read_text())
-    if cache_sha != best["cache_sha256"]:
+    trained_on = training_cache_sha(results)
+    if cache_sha != trained_on:
         raise click.ClickException(
-            f"{cache} has sha256 {cache_sha[:12]}, "
-            f"training used {best['cache_sha256'][:12]}"
+            f"{cache} has sha256 {cache_sha[:12]}, training used {trained_on[:12]}"
         )
     bundle = load_event_cache(cache)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")

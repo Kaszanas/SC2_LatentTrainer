@@ -253,3 +253,15 @@ def test_moment_steps_write_held_out_outputs_once(tmp_path, monkeypatch, name, f
     found = CliRunner().invoke(_command(name), args)
     assert found.exit_code != 0
     assert "once" in found.output, found.output
+
+
+def test_the_final_stage_names_the_cache_it_trained_on(tmp_path):
+    """final_results.json's cache wins over the search's best_config.json."""
+    from latent_trainer.evaluation.split_data import training_cache_sha
+
+    results = tmp_path / "final_results.json"
+    (tmp_path / "best_config.json").write_text(json.dumps({"cache_sha256": "search"}))
+    results.write_text(json.dumps({"runs": []}))
+    assert training_cache_sha(results) == "search"
+    results.write_text(json.dumps({"runs": [], "cache_sha256": "final"}))
+    assert training_cache_sha(results) == "final"

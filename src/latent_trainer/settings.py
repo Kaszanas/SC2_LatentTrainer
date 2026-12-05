@@ -41,6 +41,9 @@ PLOTS_DIR.mkdir(parents=True, exist_ok=True)
 # SQLite-backed MLFlow tracking — more robust than flat-file mlruns/
 # Path.resolve() gives an absolute path so Ray workers (which change cwd)
 # still write to the same database.
-DEFAULT_MLFLOW_URI = f"sqlite:///{Path('mlflow.db').resolve().as_posix()}"
+# LATENT_TRAINER_MLFLOW_URI redirects tracking too (smoke runs of the pipeline).
+DEFAULT_MLFLOW_URI = os.environ.get(
+    "LATENT_TRAINER_MLFLOW_URI", f"sqlite:///{Path('mlflow.db').resolve().as_posix()}"
+)
 
 SEED = 42

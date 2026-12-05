@@ -5,7 +5,7 @@ Usage:
     uv run --extra cuda python -m latent_trainer.evaluation crosscheck --results output/hpo/event_v1/final_results.json
     uv run --extra cuda python -m latent_trainer.evaluation test --results output/hpo/event_v1/final_results.json
     uv run --extra cuda python -m latent_trainer.evaluation report --results output/hpo/event_v1/final_results.json
-    uv run --extra cuda python -m latent_trainer.evaluation compare --results output/hpo/event_v1/final_results.json --baseline output/hpo/event_v1_bidir/final_results.json
+    uv run --extra cuda python -m latent_trainer.evaluation compare-architectures --baseline event_v1
     uv run --extra cuda python -m latent_trainer.evaluation test-flat --results output/hpo/flat_v1/final_results.json
     uv run --extra cuda python -m latent_trainer.evaluation interpret --results output/hpo/event_v1/final_results.json --split test
     uv run --extra cuda python -m latent_trainer.evaluation interpret-report --results output/hpo/event_v1/final_results.json --split test
@@ -1849,6 +1849,14 @@ def moments(
     for value in deltas:
         rule = MomentRule(delta=value, tolerance=tolerance)
         found = find_moments(curves, temperature, rule)
+        if found.empty:
+            if value == delta:
+                raise click.ClickException(
+                    f"no moment of at least {value:g} in {n_games} games; the "
+                    "win-probability curves are nearly flat (is the model trained?)"
+                )
+            rows.append({"delta": value, "main": False})
+            continue
         # A moment's fight share means something only against random windows
         # of the same lengths in the same games:
         null = fight_null(served_steps, found[found["seed"] == served])
@@ -2291,7 +2299,7 @@ def moment_pricing(
 @click.option("--seed", type=int, default=42, show_default=True)
 @click.option(
     "--strategy_run",
-    default="moments_end_tuned",
+    default="moments_end",
     show_default=True,
     help="paths_val run whose report.pkl holds the moment paths.",
 )
@@ -2849,7 +2857,7 @@ def tail_check(cache: Path, split: str, seed: int) -> None:
     "--strategy_run",
     default=None,
     help="paths_<split> folder of the strategies; default moments_end_all with "
-    "--tag all, else moments_end_tuned.",
+    "--tag all, else moments_end.",
 )
 @click.option(
     "--advice_run",
@@ -2933,7 +2941,7 @@ def feedback_report(
     info = json.loads(results.read_text())
     experiment_dir = OUTPUT_DIR / "eval" / results.parent.name
     strategy_run = strategy_run or (
-        "moments_end_all" if tag == "all" else "moments_end_tuned"
+        "moments_end_all" if tag == "all" else "moments_end"
     )
     advice_run = (
         advice_run
