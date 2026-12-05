@@ -310,7 +310,8 @@ def consensus_channels(runs: pd.DataFrame, minimum: int = CONSENSUS) -> pd.Serie
                 parsed = parse_feature(name)
                 if parsed is not None and can_advise(parsed[1]):
                     channels.add(parsed[1])
-            counts.update(channels)
+            # Sorted: ties keep a fixed order across runs (string hashes vary).
+            counts.update(sorted(channels))
         out[sample] = [c for c, k in counts.most_common() if k >= minimum]
     return pd.Series(out, dtype=object)
 
@@ -394,13 +395,15 @@ def flow_advice(
             int(race_of[result.sample_idx]),
         )
         for rank, (seconds, channel) in enumerate(top):
-            rows.append({
-                "sample_idx": int(result.sample_idx),
-                "rank": rank,
-                "channel": channel,
-                "time_s": seconds,
-                "change": float(change[rank, kept.index(channel)]),
-            })
+            rows.append(
+                {
+                    "sample_idx": int(result.sample_idx),
+                    "rank": rank,
+                    "channel": channel,
+                    "time_s": seconds,
+                    "change": float(change[rank, kept.index(channel)]),
+                }
+            )
     return pd.DataFrame(rows)
 
 
@@ -432,13 +435,15 @@ def similar_items(
         kind, item = entry.split(":", 1)
         if (kind, item) in rows.index:
             row = rows.loc[(kind, item)]
-            out.append((
-                kind,
-                item,
-                float(row["held_median"]),
-                float(row["dropped_median"]),
-                float(row["player"]),
-            ))
+            out.append(
+                (
+                    kind,
+                    item,
+                    float(row["held_median"]),
+                    float(row["dropped_median"]),
+                    float(row["player"]),
+                )
+            )
         if len(out) == n:
             break
     return out
@@ -511,36 +516,38 @@ def build_records(
         recovered = float(b.at[idx, "c_top3"]) if priced else float("nan")
         agree = bool(b.at[idx, "a_c_agree"]) if priced else False
         level, reason = confidence(agree, recovered, abstain)
-        records.append({
-            "sample_idx": idx,
-            "game": int(moment.game),
-            "replay_id": moment.replay_id,
-            "player": int(moment.player),
-            "won": bool(moment.won),
-            "start_s": float(moment.start_s),
-            "end_s": float(moment.end_s),
-            "p_start": float(moment.p_start),
-            "p_end": float(moment.p_end),
-            "drop": float(moment.p_start - moment.p_end),
-            "kind": moment.kind,
-            "fight": bool(moment.fight),
-            "n_seeds": int(moment.n_seeds),
-            "own_share": float(split.at[idx, "own_window_shapley"])
-            if idx in split.index
-            else float("nan"),
-            "why": why.get(idx, []),
-            "what_to_do": todo.get(idx, []),
-            "consensus": list(consensus.get(idx, [])),
-            "similar": similar,
-            "n_similar": int(c.at[idx, "n_neighbours"]),
-            "n_held": int(c.at[idx, "n_held"]),
-            "n_dropped": int(c.at[idx, "n_dropped"]),
-            "abstain": abstain,
-            "recovered": recovered,
-            "agree": agree,
-            "confidence": level,
-            "confidence_reason": reason,
-        })
+        records.append(
+            {
+                "sample_idx": idx,
+                "game": int(moment.game),
+                "replay_id": moment.replay_id,
+                "player": int(moment.player),
+                "won": bool(moment.won),
+                "start_s": float(moment.start_s),
+                "end_s": float(moment.end_s),
+                "p_start": float(moment.p_start),
+                "p_end": float(moment.p_end),
+                "drop": float(moment.p_start - moment.p_end),
+                "kind": moment.kind,
+                "fight": bool(moment.fight),
+                "n_seeds": int(moment.n_seeds),
+                "own_share": float(split.at[idx, "own_window_shapley"])
+                if idx in split.index
+                else float("nan"),
+                "why": why.get(idx, []),
+                "what_to_do": todo.get(idx, []),
+                "consensus": list(consensus.get(idx, [])),
+                "similar": similar,
+                "n_similar": int(c.at[idx, "n_neighbours"]),
+                "n_held": int(c.at[idx, "n_held"]),
+                "n_dropped": int(c.at[idx, "n_dropped"]),
+                "abstain": abstain,
+                "recovered": recovered,
+                "agree": agree,
+                "confidence": level,
+                "confidence_reason": reason,
+            }
+        )
     return pd.DataFrame(records)
 
 
@@ -574,7 +581,7 @@ def game_summaries(records: pd.DataFrame, n_themes: int = TOP) -> pd.DataFrame:
             named = {channel for channel, _ in record.why}
             named |= {channel for channel, _, _ in record.what_to_do}
             named |= {item for kind, item, *_ in record.similar if kind == "stat"}
-            for channel in named:
+            for channel in sorted(named):
                 weight[channel] += record.drop
                 count[channel] += 1
         themes = [
@@ -582,18 +589,20 @@ def game_summaries(records: pd.DataFrame, n_themes: int = TOP) -> pd.DataFrame:
             for channel, w in weight.most_common()
             if count[channel] >= 2 or len(part) == 1
         ][:n_themes]
-        rows.append({
-            "game": int(game),
-            "player": int(player),
-            "replay_id": part["replay_id"].iloc[0],
-            "won": bool(part["won"].iloc[0]),
-            "n_moments": len(part),
-            "total_drop": float(part["drop"].sum()),
-            "biggest": int(part.loc[part["drop"].idxmax(), "sample_idx"]),
-            "themes": themes,
-            "n_high": int((part["confidence"] == "high").sum()),
-            "sample_idxs": part["sample_idx"].tolist(),
-        })
+        rows.append(
+            {
+                "game": int(game),
+                "player": int(player),
+                "replay_id": part["replay_id"].iloc[0],
+                "won": bool(part["won"].iloc[0]),
+                "n_moments": len(part),
+                "total_drop": float(part["drop"].sum()),
+                "biggest": int(part.loc[part["drop"].idxmax(), "sample_idx"]),
+                "themes": themes,
+                "n_high": int((part["confidence"] == "high").sum()),
+                "sample_idxs": part["sample_idx"].tolist(),
+            }
+        )
     return pd.DataFrame(rows)
 
 

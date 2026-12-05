@@ -64,12 +64,15 @@ from latent_trainer.evaluation.report import (
     last_ticks,
 )
 from latent_trainer.evaluation.split_data import (
+    SPLITS,
+    check_sources,
     check_training_data,
     frozen_dir,
     guard,
     load_split,
     ood_context,
     read_predictions,
+    select_split_moments,
     split_dir,
     split_options,
 )
@@ -1928,13 +1931,23 @@ def moments(
     help="Suffix of the output folder (e.g. 'all' for --n_samples 0), so the "
     "default draw's outputs stay.",
 )
+@split_options
 def moment_causes(
-    results: Path, cache: Path, splits: Path, n_samples: int, seed: int, tag: str
+    results: Path,
+    cache: Path,
+    splits: Path,
+    n_samples: int,
+    seed: int,
+    tag: str,
+    split: str,
+    ood_parts: tuple[int, ...],
+    force: bool,
 ) -> None:
     """
-    Attribute each moment's drop to time, stat channels and units (val only).
+    Attribute each moment's drop to time, stat channels and units.
 
-    Uses the same moments as ``compare-moments`` (same selection and seed).
+    Uses the same moments as ``compare-moments`` (same selection and seed),
+    on the analysed split (val, test or ood).
 
     Parameters
     ----------
@@ -1949,7 +1962,13 @@ def moment_causes(
     seed : int
         Seed of the moment draw and of the random deletion order.
     tag : str
-        Output folder suffix; the tuning moments are always left out.
+        Output folder suffix; the tuning moments are always left out (val).
+    split : str
+        ``val``, ``test`` or ``ood``.
+    ood_parts : tuple[int, ...]
+        Amateur shards; the same as the ``wpa`` run of the moments.
+    force : bool
+        Overwrite a test or ``ood`` output.
 
     Raises
     ------
@@ -1966,32 +1985,26 @@ def moment_causes(
         summarise_moments,
     )
     from latent_trainer.paths.adapter import is_advice_channel
-    from latent_trainer.paths.compare.tune_event import drop_tuning_moments
     from latent_trainer.paths.event_data import event_collate
-    from latent_trainer.paths.moment_paths import select_moments
 
     info = json.loads(results.read_text())
     served = int(info["served"]["seed"])
     experiment_dir = OUTPUT_DIR / "eval" / results.parent.name
-    moments_path = experiment_dir / "moments_val" / "moments.parquet"
-    if not moments_path.exists():
-        raise click.ClickException(f"{moments_path} missing; run moments first.")
-    moments = select_moments(
-        pd.read_parquet(moments_path), served, n_samples, seed, anchor="end"
-    )
-    moments, n_tuning = drop_tuning_moments(
-        moments, experiment_dir / "tune_val" / "tuning_moments.parquet"
+    out_dir = split_dir(experiment_dir, "moment_causes", split, tag)
+    guard(out_dir, split, force)
+    moments, n_tuning, moments_path = select_split_moments(
+        experiment_dir, split, served, n_samples, seed, anchor="end"
     )
     click.echo(f"{len(moments)} moments ({n_tuning} tuning moments left out)")
 
-    bundle = load_event_cache(cache)
-    _check_data(results, cache, splits, bundle)
+    data = load_split(results, cache, splits, split, ood_parts)
+    check_sources(split_dir(experiment_dir, "wpa", split) / "run_info.json", data)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = load_event_model(info["served"]["checkpoint"], device)
     vae = cast(suEventGuidedVAE, model.model)
     data_config = model.hparams["data_config"]
     games = EventSequenceDataset(
-        bundle.val,
+        data.data,
         slice_ticks=data_config["slice_ticks"],
         drop_tail_frac=data_config["drop_tail_frac"],
         crop=None,
@@ -2019,8 +2032,6 @@ def moment_causes(
         if count % 25 == 0 or count == len(moments):
             click.echo(f"  [{count}/{len(moments)}] {time.time() - started:.0f} s")
 
-    suffix = f"_{tag}" if tag else ""
-    out_dir = experiment_dir / f"moment_causes_val{suffix}"
     tables, figures = out_dir / "tables", out_dir / "figures"
     tables.mkdir(parents=True, exist_ok=True)
     frames = {name: pd.DataFrame(rows) for name, rows in parts.items()}
@@ -2049,6 +2060,8 @@ def moment_causes(
                 "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
                 "results": str(results),
                 "served_seed": served,
+                "split": split,
+                "sources": data.sources,
                 "moments": str(moments_path),
                 "selection": "compare-moments --anchor end, same seed",
                 "n_samples": n_samples,
@@ -2098,12 +2111,27 @@ def moment_causes(
     default="",
     help="Folder suffix of the Part A and C runs to read, and of the output.",
 )
-def moment_pricing(results: Path, cache: Path, tag: str) -> None:
+@click.option(
+    "--splits",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=DATA_DIR / "splits.json",
+    show_default=True,
+)
+@split_options
+def moment_pricing(
+    results: Path,
+    cache: Path,
+    tag: str,
+    splits: Path,
+    split: str,
+    ood_parts: tuple[int, ...],
+    force: bool,
+) -> None:
     """
-    Price the held-on players' alternative at each answered moment (val only).
+    Price the held-on players' alternative at each answered moment.
 
-    Reads Part C (``moment-neighbours``) and Part A (``moment-causes``); both
-    must come from the same moment draw.
+    Reads Part C (``moment-neighbours``) and Part A (``moment-causes``) of the
+    same split; both must come from the same moment draw.
 
     Parameters
     ----------
@@ -2113,6 +2141,14 @@ def moment_pricing(results: Path, cache: Path, tag: str) -> None:
         Events cache the models were trained on.
     tag : str
         Folder suffix shared with the Part A and C runs.
+    splits : Path
+        Split manifest.
+    split : str
+        ``val``, ``test`` or ``ood``.
+    ood_parts : tuple[int, ...]
+        Amateur shards; the same as the Part A run.
+    force : bool
+        Overwrite a test or ``ood`` output.
 
     Raises
     ------
@@ -2125,11 +2161,11 @@ def moment_pricing(results: Path, cache: Path, tag: str) -> None:
 
     info = json.loads(results.read_text())
     experiment_dir = OUTPUT_DIR / "eval" / results.parent.name
-    suffix = f"_{tag}" if tag else ""
-    c_dir = experiment_dir / f"neighbours_val{suffix}"
-    a_table = (
-        experiment_dir / f"moment_causes_val{suffix}" / "tables" / "per_moment.csv"
-    )
+    c_dir = split_dir(experiment_dir, "neighbours", split, tag)
+    a_dir = split_dir(experiment_dir, "moment_causes", split, tag)
+    a_table = a_dir / "tables" / "per_moment.csv"
+    out_dir = split_dir(experiment_dir, "moment_pricing", split, tag)
+    guard(out_dir, split, force)
     for path in (c_dir / "per_moment.csv", c_dir / "items.parquet", a_table):
         if not path.exists():
             raise click.ClickException(f"{path} missing; run Parts A and C first.")
@@ -2139,19 +2175,22 @@ def moment_pricing(results: Path, cache: Path, tag: str) -> None:
     stat_items = items[items["kind"] == "stat"]
     a_top = pd.read_csv(a_table).set_index("sample_idx")["top_own_channel"]
 
-    bundle = load_event_cache(cache)
+    data = load_split(results, cache, splits, split, ood_parts)
+    check_sources(a_dir / "run_info.json", data)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = load_event_model(info["served"]["checkpoint"], device)
     vae = cast(suEventGuidedVAE, model.model)
     data_config = model.hparams["data_config"]
     games = EventSequenceDataset(
-        bundle.val,
+        data.data,
         slice_ticks=data_config["slice_ticks"],
         drop_tail_frac=data_config["drop_tail_frac"],
         crop=None,
     )
     collate = event_collate(model)
-    channel_index = {name: i for i, name in enumerate(bundle.stat_channel_names)}
+    channel_index = {
+        name: i for i, name in enumerate(data.reference.stat_channel_names)
+    }
 
     rows = []
     started = time.time()
@@ -2179,7 +2218,6 @@ def moment_pricing(results: Path, cache: Path, tag: str) -> None:
         if count % 50 == 0 or count == len(c_moments):
             click.echo(f"  [{count}/{len(c_moments)}] {time.time() - started:.0f} s")
 
-    out_dir = experiment_dir / f"moment_pricing_val{suffix}"
     out_dir.mkdir(parents=True, exist_ok=True)
     table = pd.DataFrame(rows)
     table.to_csv(out_dir / "per_moment.csv", index=False)
@@ -2196,6 +2234,8 @@ def moment_pricing(results: Path, cache: Path, tag: str) -> None:
             {
                 "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
                 "results": str(results),
+                "split": split,
+                "sources": data.sources,
                 "moments": len(table),
                 "reference": "player's own change ramped over the window",
                 "seconds": round(time.time() - started, 1),
@@ -2270,9 +2310,16 @@ def moment_pricing(results: Path, cache: Path, tag: str) -> None:
     show_default=True,
     help=(
         "'drawn': the moments of moment-causes (the strategies' draw); 'all': "
-        "every eligible validation moment except the tuning moments."
+        "every eligible moment of the split (on val, except the tuning moments)."
     ),
 )
+@click.option(
+    "--splits",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=DATA_DIR / "splits.json",
+    show_default=True,
+)
+@split_options
 def advice_outcome(
     results: Path,
     cache: Path,
@@ -2285,9 +2332,16 @@ def advice_outcome(
     strategy_run: str,
     channels: str,
     moment_set: str,
+    splits: Path,
+    split: str,
+    ood_parts: tuple[int, ...],
+    force: bool,
 ) -> None:
     """
-    Test whether advice predicts real wins (V1; validation only).
+    Test whether advice predicts real wins (V1).
+
+    On the analysed split (val, test or ood); the reference population and
+    neighbours are always the training games, the temperature is validation's.
 
     The player's actual change over the window after an anchor is aligned
     with each advice source; the real game result is regressed on the
@@ -2320,6 +2374,14 @@ def advice_outcome(
     moment_set : str
         ``drawn`` moments, or ``all`` eligible ones (tuning moments excluded);
         the strategies only exist for the drawn ones.
+    splits : Path
+        Split manifest.
+    split : str
+        ``val``, ``test`` or ``ood``.
+    ood_parts : tuple[int, ...]
+        Amateur shards; the same as the latent export.
+    force : bool
+        Overwrite a test or ``ood`` output.
 
     Raises
     ------
@@ -2351,13 +2413,17 @@ def advice_outcome(
     info = json.loads(results.read_text())
     served = int(info["served"]["seed"])
     experiment_dir = OUTPUT_DIR / "eval" / results.parent.name
+    suffix = "" if channels == "all" else f"_{channels}"
+    suffix += "" if moment_set == "drawn" else "_allmoments"
+    out_dir = split_dir(experiment_dir, "advice_outcome", split, suffix.lstrip("_"))
+    guard(out_dir, split, force)
     stems = {
-        split: experiment_dir / "latents" / f"{split}_s{served}"
-        for split in ("train", "val")
+        "train": experiment_dir / "latents" / f"train_s{served}",
+        "val": experiment_dir / "latents" / f"{split}_s{served}",
     }
-    temperature_path = experiment_dir / "calibration_val" / "temperature.json"
-    moments_path = experiment_dir / "moment_causes_val" / "moments.parquet"
-    run_dir = experiment_dir / "paths_val" / strategy_run
+    temperature_path = frozen_dir(experiment_dir, "calibration") / "temperature.json"
+    moments_path = split_dir(experiment_dir, "moment_causes", split) / "moments.parquet"
+    run_dir = split_dir(experiment_dir, "paths", split) / strategy_run
     needed = [temperature_path, moments_path, run_dir / "report.pkl"]
     needed += [run_dir / "samples.csv"]
     needed += [stem.with_suffix(".json") for stem in stems.values()]
@@ -2370,7 +2436,8 @@ def advice_outcome(
     click.echo("Loading latents, cache and model ...")
     train, val = TickLatents.load(stems["train"]), TickLatents.load(stems["val"])
     train_cache, val_cache = StateCache(train), StateCache(val)
-    bundle = load_event_cache(cache)
+    data = load_split(results, cache, splits, split, ood_parts)
+    check_sources(stems["val"].with_suffix(".json"), data)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = load_event_model(info["served"]["checkpoint"], device)
     vae = cast(suEventGuidedVAE, model.model)
@@ -2378,7 +2445,7 @@ def advice_outcome(
     names = [name for name in kept if is_advice_channel(name)]
     if channels == "controllable":
         names = [name for name in names if is_controllable(name)]
-    raw_index = {name: i for i, name in enumerate(bundle.stat_channel_names)}
+    raw_index = {name: i for i, name in enumerate(data.reference.stat_channel_names)}
     channel_set = channels
     channels = np.array([raw_index[name] for name in names])
     kept_index = np.array([kept.index(name) for name in names])
@@ -2406,17 +2473,11 @@ def advice_outcome(
     )
     if moment_set == "all":
         from latent_trainer.paths.compare.tune_event import MOMENT_KEY
-        from latent_trainer.paths.moment_paths import select_moments
 
         key = list(MOMENT_KEY)
-        every = pd.read_parquet(experiment_dir / "moments_val" / "moments.parquet")
-        eligible = select_moments(every, served, 0, 0, anchor="end")
-        tuning_path = experiment_dir / "tune_val" / "tuning_moments.parquet"
-        if tuning_path.exists():
-            tuning = pd.read_parquet(tuning_path)[key]
-            eligible = eligible.merge(tuning, on=key, how="left", indicator=True)
-            eligible = eligible[eligible["_merge"] == "left_only"]
-            eligible = eligible.drop(columns="_merge")
+        eligible, _, _ = select_split_moments(
+            experiment_dir, split, served, 0, 0, anchor="end"
+        )
         moments = eligible.merge(
             moments[[*key, "drawn_idx"]], on=key, how="left"
         ).fillna({"drawn_idx": -1})
@@ -2457,13 +2518,18 @@ def advice_outcome(
     def population_at(anchor_s: float):
         if anchor_s not in populations:
             populations[anchor_s] = build_population(
-                train, train_cache, bundle.train, anchor_s, window_s, channels
+                train,
+                train_cache,
+                data.reference.train,
+                anchor_s,
+                window_s,
+                channels,
             )
         return populations[anchor_s]
 
     started = time.time()
     states, arrays = advise_states(
-        states, val, bundle.val, population_at, channels, window_s, k=k
+        states, val, data.data, population_at, channels, window_s, k=k
     )
     click.echo(
         f"Advice A/B for {len(states)} states over {len(populations)} anchors "
@@ -2565,9 +2631,6 @@ def advice_outcome(
                     | compare_sources(part, f"align_{source}", "align_A", rng, n_boot)
                 )
 
-    suffix = "" if channel_set == "all" else f"_{channel_set}"
-    suffix += "" if moment_set == "drawn" else "_allmoments"
-    out_dir = experiment_dir / f"advice_outcome_val{suffix}"
     out_dir.mkdir(parents=True, exist_ok=True)
     summary = pd.DataFrame(rows_out)
     summary.to_csv(out_dir / "summary.csv", index=False)
@@ -2581,6 +2644,8 @@ def advice_outcome(
             {
                 "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
                 "results": str(results),
+                "split": split,
+                "sources": data.sources,
                 "strategy_run": strategy_run,
                 "channel_set": channel_set,
                 "moment_set": moment_set,
@@ -2783,26 +2848,36 @@ def tail_check(cache: Path, split: str, seed: int) -> None:
 @click.option(
     "--strategy_run",
     default=None,
-    help="paths_val folder of the strategies; default moments_end_all with "
+    help="paths_<split> folder of the strategies; default moments_end_all with "
     "--tag all, else moments_end_tuned.",
 )
 @click.option(
     "--advice_run",
-    default="advice_outcome_val_controllable_allmoments",
-    show_default=True,
-    help="advice-outcome folder whose states check confidence against outcomes.",
+    default=None,
+    help="advice-outcome folder whose states check confidence against outcomes; "
+    "default advice_outcome_<split>_controllable_allmoments.",
 )
 @click.option("--n_examples", type=int, default=3, show_default=True)
 @click.option("--n_boot", type=int, default=500, show_default=True)
 @click.option("--seed", type=int, default=42, show_default=True)
+@click.option(
+    "--split",
+    type=click.Choice(SPLITS),
+    default="val",
+    show_default=True,
+    help="Split whose Part A, B and C runs are assembled.",
+)
+@click.option("--force", is_flag=True, help="Overwrite a test or ood output.")
 def feedback_report(
     results: Path,
     tag: str,
     strategy_run: str | None,
-    advice_run: str,
+    advice_run: str | None,
     n_examples: int,
     n_boot: int,
     seed: int,
+    split: str,
+    force: bool,
 ) -> None:
     """
     Assemble feedback per moment and per game from the saved analyses.
@@ -2820,8 +2895,8 @@ def feedback_report(
     tag : str
         Folder suffix of the Part A, B and C runs.
     strategy_run : str | None
-        ``paths_val`` folder of the strategy run.
-    advice_run : str
+        ``paths_<split>`` folder of the strategy run.
+    advice_run : str | None
         ``advice-outcome`` folder with ``states.parquet``.
     n_examples : int
         Examples per confidence level (and games) in ``examples.md``.
@@ -2829,11 +2904,15 @@ def feedback_report(
         Bootstrap resamples of games for the confidence check.
     seed : int
         Seed of the example draw and the bootstrap.
+    split : str
+        ``val``, ``test`` or ``ood``.
+    force : bool
+        Overwrite a test or ``ood`` output.
 
     Raises
     ------
     click.ClickException
-        If an input is missing.
+        If an input is missing, or the parts were built on different games.
     """
     import pickle
 
@@ -2853,14 +2932,21 @@ def feedback_report(
 
     info = json.loads(results.read_text())
     experiment_dir = OUTPUT_DIR / "eval" / results.parent.name
-    suffix = f"_{tag}" if tag else ""
     strategy_run = strategy_run or (
         "moments_end_all" if tag == "all" else "moments_end_tuned"
     )
-    a_dir = experiment_dir / f"moment_causes_val{suffix}"
-    c_dir = experiment_dir / f"neighbours_val{suffix}"
-    b_dir = experiment_dir / f"moment_pricing_val{suffix}"
-    run_dir = experiment_dir / "paths_val" / strategy_run
+    advice_run = (
+        advice_run
+        or split_dir(
+            experiment_dir, "advice_outcome", split, "controllable_allmoments"
+        ).name
+    )
+    out_dir = split_dir(experiment_dir, "feedback", split, tag)
+    guard(out_dir, split, force)
+    a_dir = split_dir(experiment_dir, "moment_causes", split, tag)
+    c_dir = split_dir(experiment_dir, "neighbours", split, tag)
+    b_dir = split_dir(experiment_dir, "moment_pricing", split, tag)
+    run_dir = split_dir(experiment_dir, "paths", split) / strategy_run
     needed = [
         a_dir / "moments.parquet",
         a_dir / "causes.parquet",
@@ -2875,6 +2961,19 @@ def feedback_report(
     for needed_path in needed:
         if not needed_path.exists():
             raise click.ClickException(f"{needed_path} missing.")
+    # Parts A, B and C index the same games only if built from the same files:
+    recorded = {}
+    for part_dir in (a_dir, c_dir, b_dir, run_dir):
+        info_path = part_dir / "run_info.json"
+        if info_path.exists():
+            found = json.loads(info_path.read_text()).get("sources")
+            if found is not None:
+                recorded[part_dir.name] = [Path(f).name for f in found]
+    if len({tuple(found) for found in recorded.values()}) > 1:
+        raise click.ClickException(
+            f"Parts were built from different source files: {recorded}"
+        )
+    sources = next(iter(recorded.values()), None)
     rng = np.random.default_rng(seed)
 
     moments = pd.read_parquet(a_dir / "moments.parquet")
@@ -2938,7 +3037,6 @@ def feedback_report(
     else:
         click.echo(f"{states_path} missing; confidence not checked on outcomes.")
 
-    out_dir = experiment_dir / f"feedback_val{suffix}"
     out_dir.mkdir(parents=True, exist_ok=True)
     stored = records.copy()
     for column in ("why", "what_to_do", "consensus", "similar"):
@@ -2963,7 +3061,7 @@ def feedback_report(
     checks_table.to_csv(out_dir / "confidence_vs_outcome.csv", index=False)
 
     indexed = records.set_index("sample_idx", drop=False)
-    lines = ["# Feedback examples (validation; drawn at random)", ""]
+    lines = [f"# Feedback examples ({split}; drawn at random)", ""]
     for level in ("high", "medium", "low"):
         pool = records[records["confidence"] == level]
         if pool.empty:
@@ -2984,6 +3082,8 @@ def feedback_report(
             {
                 "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
                 "results": str(results),
+                "split": split,
+                "sources": sources,
                 "tag": tag,
                 "strategy_run": strategy_run,
                 "advice_run": advice_run,

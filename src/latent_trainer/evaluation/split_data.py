@@ -524,3 +524,104 @@ def split_options(command: Callable) -> Callable:
         click.option("--force", is_flag=True, help="Overwrite a test or ood output."),
     ]
     return functools.reduce(lambda f, option: option(f), reversed(options), command)
+
+
+def check_sources(info_path: Path, data: SplitData) -> None:
+    """
+    Refuse to mix outputs built on different games of the same split.
+
+    Moments and latents index games by their position in the analysed split,
+    so a later step must load the same cache files (for ``ood``, the same
+    shards) as the step that wrote them. Outputs that predate the record are
+    accepted.
+
+    Parameters
+    ----------
+    info_path : Path
+        ``run_info.json`` (or latent ``.json``) of the earlier step.
+    data : SplitData
+        Games this run loaded.
+
+    Raises
+    ------
+    click.ClickException
+        If the earlier step recorded other source files.
+    """
+    if not info_path.exists():
+        return
+    recorded = json.loads(info_path.read_text()).get("sources")
+    if recorded is None:
+        return
+    earlier = [Path(s).name for s in recorded]
+    now = [Path(s).name for s in data.sources]
+    if earlier != now:
+        raise click.ClickException(
+            f"{info_path} was built from {earlier}, this run loads {now}; "
+            "use the same --ood_parts"
+        )
+
+
+def select_split_moments(
+    experiment_dir: Path,
+    split: str,
+    served: int,
+    n_samples: int,
+    seed: int,
+    anchor: str = "end",
+    keep_tuning: bool = False,
+    moments_path: Path | None = None,
+) -> tuple[pd.DataFrame, int, Path]:
+    """
+    Draw the analysed moments of a split, as every moment step does.
+
+    The tune-event moments are validation games, so they are left out on
+    validation only (after the draw, so the draw itself is unchanged).
+
+    Parameters
+    ----------
+    experiment_dir : Path
+        ``output/eval/<experiment>``.
+    split : str
+        ``val``, ``test`` or ``ood``.
+    served : int
+        Served model seed.
+    n_samples : int
+        Moments to draw; 0 keeps all.
+    seed : int
+        Seed of the draw.
+    anchor : str
+        ``end`` or ``start``, by default "end".
+    keep_tuning : bool
+        Keep the tuning moments, by default False.
+    moments_path : Path | None
+        Moments table; default ``moments_<split>/moments.parquet``.
+
+    Returns
+    -------
+    tuple[pd.DataFrame, int, Path]
+        The moments, how many tuning moments were left out, and the table read.
+
+    Raises
+    ------
+    click.ClickException
+        If the moments table is missing.
+    """
+    from latent_trainer.paths.compare.tune_event import drop_tuning_moments
+    from latent_trainer.paths.moment_paths import select_moments
+
+    path = (
+        moments_path or split_dir(experiment_dir, "moments", split) / "moments.parquet"
+    )
+    if not path.exists():
+        raise click.ClickException(
+            f"{path} missing; run moments --split {split} first."
+        )
+    moments = select_moments(
+        pd.read_parquet(path), served, n_samples, seed, anchor=anchor
+    )
+    n_tuning = 0
+    if split == "val" and not keep_tuning:
+        moments, n_tuning = drop_tuning_moments(
+            moments, frozen_dir(experiment_dir, "tune") / "tuning_moments.parquet"
+        )
+    return moments, n_tuning, path

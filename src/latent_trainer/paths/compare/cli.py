@@ -13,6 +13,7 @@ import pandas as pd
 import pytorch_lightning as pl
 import torch
 
+from latent_trainer.evaluation.split_data import split_options
 from latent_trainer.paths.compare.aggregate import jaccard_between_methods, summarise
 from latent_trainer.paths.compare.cross_dataset import (
     build_cross_dataset,
@@ -444,6 +445,13 @@ def _run_table(report) -> pd.DataFrame:
     default=None,
     help="Championship flow (train-flow-event); adds neural_flow to the methods.",
 )
+@click.option(
+    "--splits",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=DATA_DIR / "splits.json",
+    show_default=True,
+)
+@split_options
 def cmd_compare_event(
     results: Path,
     cache: Path,
@@ -456,13 +464,18 @@ def cmd_compare_event(
     config: Path | None,
     output_dir: Path | None,
     flow_checkpoint: Path | None,
+    splits: Path,
+    split: str,
+    ood_parts: tuple[int, ...],
+    force: bool,
 ) -> None:
     """
     Run the paper's path comparison on the event model at one game minute.
 
-    Validation only: losers come from the validation split, the reference
-    winners from the training split. Writes the paper's tables and plots, a
-    per-run CSV and the pickled report.
+    Losers come from the analysed split (val, test or ood), the reference
+    winners from the training split. Held-out splits use the method settings
+    tuned on validation (``--config``). Writes the paper's tables and plots,
+    a per-run CSV and the pickled report.
 
     Parameters
     ----------
@@ -488,7 +501,16 @@ def cmd_compare_event(
         Output directory.
     flow_checkpoint : Path | None
         Championship flow checkpoint.
+    splits : Path
+        Split manifest.
+    split : str
+        ``val``, ``test`` or ``ood``.
+    ood_parts : tuple[int, ...]
+        Amateur shards; empty uses all.
+    force : bool
+        Overwrite a test or ``ood`` output.
     """
+    from latent_trainer.evaluation.split_data import guard, load_split, split_dir
     from latent_trainer.paths.event_data import run_event_comparison
 
     pl.seed_everything(seed)
@@ -496,8 +518,11 @@ def cmd_compare_event(
     checkpoint = Path(info["served"]["checkpoint"])
     experiment = results.parent.name
     output_dir = output_dir or (
-        OUTPUT_DIR / "eval" / experiment / "paths_val" / f"{anchor_min:g}min"
+        split_dir(OUTPUT_DIR / "eval" / experiment, "paths", split)
+        / f"{anchor_min:g}min"
     )
+    guard(output_dir, split, force)
+    data = load_split(results, cache, splits, split, ood_parts)
     output_dir.mkdir(parents=True, exist_ok=True)
 
     method_specs = _parse_methods(methods)
@@ -510,7 +535,9 @@ def cmd_compare_event(
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     report, records, unranked = run_event_comparison(
         checkpoint=checkpoint,
-        cache_path=cache,
+        reference=data.reference,
+        analysed_split=data.data,
+        dataset_path=cache,
         anchor_s=anchor_min * 60.0,
         method_specs=method_specs,
         n_samples=n_samples,
@@ -522,7 +549,10 @@ def cmd_compare_event(
     )
     save_report(report, output_dir)
     _run_table(report).to_csv(output_dir / "runs.csv", index=False)
-    pd.DataFrame(records).to_csv(output_dir / "samples.csv", index=False)
+    sample_table = pd.DataFrame(records)
+    if len(sample_table):
+        sample_table["replay_id"] = [data.ids[i] for i in sample_table["replay_index"]]
+    sample_table.to_csv(output_dir / "samples.csv", index=False)
     (output_dir / "run_info.json").write_text(
         json.dumps(
             {
@@ -530,7 +560,9 @@ def cmd_compare_event(
                 "checkpoint": str(checkpoint),
                 "served_seed": info["served"]["seed"],
                 "cache": str(cache),
-                "split": "val",
+                "split": split,
+                "sources": data.sources,
+                "config": str(config) if config else None,
                 "anchor_min": anchor_min,
                 "flow_checkpoint": str(flow_checkpoint) if flow_checkpoint else None,
                 "n_samples": n_samples,
@@ -618,6 +650,13 @@ def cmd_compare_event(
     default=False,
     help="Keep the tune-event tuning moments (left out by default).",
 )
+@click.option(
+    "--splits",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=DATA_DIR / "splits.json",
+    show_default=True,
+)
+@split_options
 def cmd_compare_moments(
     results: Path,
     cache: Path,
@@ -632,11 +671,17 @@ def cmd_compare_moments(
     output_dir: Path | None,
     flow_checkpoint: Path | None,
     keep_tuning: bool,
+    splits: Path,
+    split: str,
+    ood_parts: tuple[int, ...],
+    force: bool,
 ) -> None:
     """
     Run the paper's path comparison from the moments where games turned.
 
-    Validation only. Each early, stable moment caused by the player starts a
+    On the moments of the analysed split (val, test or ood; held-out splits
+    use the validation-tuned ``--config``). Each early, stable moment caused
+    by the player starts a
     path from that player's state just after the drop (its end rounded up to
     the 30 s decode grid) or just before it (its start rounded down);
     reference winners come from the exported training latents at the same
@@ -670,7 +715,15 @@ def cmd_compare_moments(
         Championship flow checkpoint.
     keep_tuning : bool
         Keep the moments ``tune-event`` tuned on; they are dropped after the
-        draw by default, so a draw without them is unchanged.
+        draw by default (validation only), so a draw without them is unchanged.
+    splits : Path
+        Split manifest.
+    split : str
+        ``val``, ``test`` or ``ood``.
+    ood_parts : tuple[int, ...]
+        Amateur shards; the same as the ``wpa`` run of the moments.
+    force : bool
+        Overwrite a test or ``ood`` output.
 
     Raises
     ------
@@ -678,43 +731,46 @@ def cmd_compare_moments(
         If the moments or the exported latents are missing.
     """
     from latent_trainer.evaluation.predict import load_event_model
-    from latent_trainer.features.data_utils import load_event_cache
-    from latent_trainer.paths.compare.results import ComparisonReport
-    from latent_trainer.paths.compare.tune_event import drop_tuning_moments
-    from latent_trainer.paths.latents import TickLatents
-    from latent_trainer.paths.moment_paths import (
-        analyse_moments,
-        moment_breakdown,
-        select_moments,
+    from latent_trainer.evaluation.split_data import (
+        check_sources,
+        guard,
+        load_split,
+        select_split_moments,
+        split_dir,
     )
+    from latent_trainer.paths.compare.results import ComparisonReport
+    from latent_trainer.paths.latents import TickLatents
+    from latent_trainer.paths.moment_paths import analyse_moments, moment_breakdown
 
     pl.seed_everything(seed)
     info = json.loads(results.read_text())
     served = int(info["served"]["seed"])
     checkpoint = Path(info["served"]["checkpoint"])
     experiment_dir = OUTPUT_DIR / "eval" / results.parent.name
-    moments_path = moments_path or experiment_dir / "moments_val" / "moments.parquet"
     latents_stem = experiment_dir / "latents" / f"train_s{served}"
-    for path in (moments_path, latents_stem.with_suffix(".json")):
-        if not path.exists():
-            raise click.ClickException(
-                f"{path} missing; run moments and export-latents first."
-            )
-    output_dir = output_dir or experiment_dir / "paths_val" / f"moments_{anchor}"
-    output_dir.mkdir(parents=True, exist_ok=True)
+    if not latents_stem.with_suffix(".json").exists():
+        raise click.ClickException(
+            f"{latents_stem}.json missing; run export-latents first."
+        )
+    output_dir = output_dir or (
+        split_dir(experiment_dir, "paths", split) / f"moments_{anchor}"
+    )
+    guard(output_dir, split, force)
     method_specs = _parse_methods(methods)
     method_specs, flow_model = _with_flow(method_specs, flow_checkpoint)
     if config is not None:
         method_specs = apply_config(method_specs, load_config(config))
 
-    moments = select_moments(
-        pd.read_parquet(moments_path), served, n_samples, seed, anchor=anchor
+    moments, n_tuning, moments_path = select_split_moments(
+        experiment_dir,
+        split,
+        served,
+        n_samples,
+        seed,
+        anchor=anchor,
+        keep_tuning=keep_tuning,
+        moments_path=moments_path,
     )
-    n_tuning = 0
-    if not keep_tuning:
-        moments, n_tuning = drop_tuning_moments(
-            moments, experiment_dir / "tune_val" / "tuning_moments.parquet"
-        )
     print(f"Tuning moments left out: {n_tuning}")
     print(
         f"Methods: {[s.name for s in method_specs]}; {len(moments)} moments in "
@@ -722,11 +778,13 @@ def cmd_compare_moments(
     )
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = load_event_model(checkpoint, device)
-    bundle = load_event_cache(cache)
+    data = load_split(results, cache, splits, split, ood_parts)
+    check_sources(split_dir(experiment_dir, "wpa", split) / "run_info.json", data)
+    output_dir.mkdir(parents=True, exist_ok=True)
     found, records, unranked = analyse_moments(
         model=model,
-        train=bundle.train,
-        val=bundle.val,
+        train=data.reference.train,
+        val=data.data,
         train_latents=TickLatents.load(latents_stem),
         moments=moments,
         method_specs=method_specs,
@@ -759,7 +817,9 @@ def cmd_compare_moments(
                 "checkpoint": str(checkpoint),
                 "served_seed": served,
                 "cache": str(cache),
-                "split": "val",
+                "split": split,
+                "sources": data.sources,
+                "config": str(config) if config else None,
                 "moments": str(moments_path),
                 "train_latents": str(latents_stem),
                 "selection": "seed == served, early, stable, cause == own",

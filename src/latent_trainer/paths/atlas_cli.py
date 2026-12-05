@@ -10,6 +10,7 @@ import click
 import numpy as np
 import torch
 
+from latent_trainer.evaluation.split_data import split_options
 from latent_trainer.settings import DATA_DIR, OUTPUT_DIR
 
 DEFAULT_RESULTS = OUTPUT_DIR / "hpo" / "event_v1" / "final_results.json"
@@ -638,6 +639,13 @@ def cmd_train_flow_event(
     help="Suffix of the output folder (e.g. 'all' for --n_samples 0), so the "
     "default draw's outputs stay.",
 )
+@click.option(
+    "--splits",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=DATA_DIR / "splits.json",
+    show_default=True,
+)
+@split_options
 def cmd_moment_neighbours(
     results: Path,
     cache: Path,
@@ -647,9 +655,16 @@ def cmd_moment_neighbours(
     delta: float,
     min_group: int,
     tag: str,
+    splits: Path,
+    split: str,
+    ood_parts: tuple[int, ...],
+    force: bool,
 ) -> None:
     """
-    Compare each moment's player with matched training players (val only).
+    Compare each moment's player with matched training players.
+
+    On the moments of the analysed split (val, test or ood); the neighbours
+    are always training players.
 
     Uses the moments of ``compare-moments`` (end anchor, same seed). Neighbours
     are matched on both players' supervised latents at the window's start;
@@ -672,7 +687,15 @@ def cmd_moment_neighbours(
     min_group : int
         Fewest held-on and dropped neighbours to answer.
     tag : str
-        Output folder suffix; the tuning moments are always left out.
+        Output folder suffix; the tuning moments are always left out (val).
+    splits : Path
+        Split manifest.
+    split : str
+        ``val``, ``test`` or ``ood``.
+    ood_parts : tuple[int, ...]
+        Amateur shards; the same as the latent export.
+    force : bool
+        Overwrite a test or ``ood`` output.
 
     Raises
     ------
@@ -681,11 +704,16 @@ def cmd_moment_neighbours(
     """
     import pandas as pd
 
-    from latent_trainer.features.data_utils import load_event_cache
+    from latent_trainer.evaluation.split_data import (
+        check_sources,
+        frozen_dir,
+        guard,
+        load_split,
+        select_split_moments,
+        split_dir,
+    )
     from latent_trainer.paths.adapter import is_advice_channel
-    from latent_trainer.paths.compare.tune_event import drop_tuning_moments
     from latent_trainer.paths.latents import TickLatents
-    from latent_trainer.paths.moment_paths import select_moments
     from latent_trainer.paths.neighbours import (
         EVENT_KINDS,
         StateCache,
@@ -695,28 +723,28 @@ def cmd_moment_neighbours(
 
     seed_model, _ = _checkpoint(results, None)
     experiment_dir = OUTPUT_DIR / "eval" / results.parent.name
-    moments_path = experiment_dir / "moments_val" / "moments.parquet"
-    temperature_path = experiment_dir / "calibration_val" / "temperature.json"
+    out_dir = split_dir(experiment_dir, "neighbours", split, tag)
+    guard(out_dir, split, force)
+    temperature_path = frozen_dir(experiment_dir, "calibration") / "temperature.json"
     stems = {
-        split: _latents_dir(results) / f"{split}_s{seed_model}"
-        for split in ("train", "val")
+        "train": _latents_dir(results) / f"train_s{seed_model}",
+        "val": _latents_dir(results) / f"{split}_s{seed_model}",
     }
-    needed = [moments_path, temperature_path]
+    needed = [temperature_path]
     needed += [stem.with_suffix(".json") for stem in stems.values()]
     for path in needed:
         if not path.exists():
             raise click.ClickException(f"{path} missing.")
-    moments = select_moments(
-        pd.read_parquet(moments_path), seed_model, n_samples, seed, anchor="end"
-    )
-    moments, n_tuning = drop_tuning_moments(
-        moments, experiment_dir / "tune_val" / "tuning_moments.parquet"
+    moments, n_tuning, _ = select_split_moments(
+        experiment_dir, split, seed_model, n_samples, seed, anchor="end"
     )
     click.echo(f"{len(moments)} moments ({n_tuning} tuning moments left out)")
     temperature = float(json.loads(temperature_path.read_text())["temperature"])
     click.echo("Loading latents and cache ...")
     train, val = TickLatents.load(stems["train"]), TickLatents.load(stems["val"])
-    bundle = load_event_cache(cache)
+    data = load_split(results, cache, splits, split, ood_parts)
+    check_sources(stems["val"].with_suffix(".json"), data)
+    bundle = data.reference
     type_ids = {name: i for i, name in enumerate(bundle.event_type_names)}
     kind_types = {
         kind: np.array([type_ids[name] for name in names])
@@ -732,7 +760,7 @@ def cmd_moment_neighbours(
             train,
             val,
             bundle.train,
-            bundle.val,
+            data.data,
             train_cache,
             val_cache,
             list(bundle.stat_channel_names),
@@ -755,7 +783,6 @@ def cmd_moment_neighbours(
         if count % 50 == 0 or count == len(moments):
             click.echo(f"  [{count}/{len(moments)}] {time.time() - started:.0f} s")
 
-    out_dir = experiment_dir / ("neighbours_val" + (f"_{tag}" if tag else ""))
     out_dir.mkdir(parents=True, exist_ok=True)
     columns = ["sample_idx", "game", "player", "kind", "fight", "start_s", "end_s"]
     per_moment = pd.DataFrame(summaries).merge(moments[columns], on="sample_idx")
@@ -765,7 +792,11 @@ def cmd_moment_neighbours(
         pd.concat(found_items, ignore_index=True).to_parquet(out_dir / "items.parquet")
 
     # Agreement with Part A (same moments, same sample_idx):
-    causes = experiment_dir / "moment_causes_val" / "tables" / "per_moment.csv"
+    causes = (
+        split_dir(experiment_dir, "moment_causes", split, tag)
+        / "tables"
+        / "per_moment.csv"
+    )
     agreement = None
     causes_info = causes.parent.parent / "run_info.json"
     same_draw = causes_info.exists() and {
@@ -792,6 +823,8 @@ def cmd_moment_neighbours(
                 "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
                 "results": str(results),
                 "seed_model": seed_model,
+                "split": split,
+                "sources": data.sources,
                 "moments": "compare-moments --anchor end, same seed",
                 "n_samples": n_samples,
                 "seed": seed,

@@ -2,17 +2,20 @@
 
 import json
 from dataclasses import asdict
+from types import SimpleNamespace
 
 import click
 import numpy as np
 import pandas as pd
 import pytest
 import torch
+from click.testing import CliRunner
 from test_evaluation_predict import _split
 from test_event_test_only import _reference, _samples
 
 from latent_trainer.evaluation.__main__ import _apply_calibration
 from latent_trainer.evaluation.split_data import (
+    check_sources,
     frozen_dir,
     guard,
     load_ood,
@@ -20,6 +23,7 @@ from latent_trainer.evaluation.split_data import (
     ood_context,
     read_predictions,
     refuse_held_out,
+    select_split_moments,
     split_dir,
 )
 from latent_trainer.features.data_utils import _split_from_spec, collate_event_sequences
@@ -147,3 +151,105 @@ def test_held_out_calibration_applies_the_validation_temperature(tmp_path):
         _apply_calibration(tmp_path, unused, 45, "ood", 20, False)
     with pytest.raises(click.ClickException, match="seed 45"):
         _apply_calibration(tmp_path, unused, 46, "ood", 20, True)
+
+
+def test_later_steps_must_load_the_same_games(tmp_path):
+    """Moments index games by position, so the source files must match."""
+    info = tmp_path / "run_info.json"
+    data = SimpleNamespace(sources=["/data/x_part00.pt", "/data/x_part01.pt"])
+    check_sources(tmp_path / "missing.json", data)
+    info.write_text(json.dumps({"split": "ood"}))
+    check_sources(info, data)
+    info.write_text(json.dumps({"sources": ["/other/x_part00.pt", "x_part01.pt"]}))
+    check_sources(info, data)
+    info.write_text(json.dumps({"sources": ["x_part00.pt"]}))
+    with pytest.raises(click.ClickException, match="same --ood_parts"):
+        check_sources(info, data)
+
+
+def test_tuning_moments_are_left_out_on_validation_only(tmp_path, monkeypatch):
+    """The tuning moments are validation games; other splits keep every moment."""
+    import latent_trainer.paths.moment_paths as moment_paths
+
+    monkeypatch.setattr(moment_paths, "select_moments", lambda frame, *a, **k: frame)
+    moments = pd.DataFrame(
+        {"game": [0, 1, 2], "player": [0, 1, 0], "start_s": [60.0, 90.0, 120.0]}
+    ).assign(sample_idx=lambda f: f.index)
+    for split in ("val", "ood"):
+        folder = split_dir(tmp_path, "moments", split)
+        folder.mkdir()
+        moments.to_parquet(folder / "moments.parquet")
+    (tmp_path / "tune_val").mkdir()
+    moments.iloc[[1]].to_parquet(tmp_path / "tune_val" / "tuning_moments.parquet")
+
+    kept, n_tuning, path = select_split_moments(tmp_path, "val", 45, 0, 0)
+    assert n_tuning == 1 and kept["game"].tolist() == [0, 2]
+    assert path == tmp_path / "moments_val" / "moments.parquet"
+    kept, n_tuning, _ = select_split_moments(
+        tmp_path, "val", 45, 0, 0, keep_tuning=True
+    )
+    assert n_tuning == 0 and len(kept) == 3
+    kept, n_tuning, _ = select_split_moments(tmp_path, "ood", 45, 0, 0)
+    assert n_tuning == 0 and len(kept) == 3
+    with pytest.raises(click.ClickException, match="--split test"):
+        select_split_moments(tmp_path, "test", 45, 0, 0)
+
+
+def _command(name):
+    from latent_trainer.evaluation.__main__ import cli
+    from latent_trainer.paths.atlas_cli import cmd_moment_neighbours
+    from latent_trainer.paths.compare.cli import cmd_compare_event, cmd_compare_moments
+
+    paths = {
+        "compare-event": cmd_compare_event,
+        "compare-moments": cmd_compare_moments,
+        "moment-neighbours": cmd_moment_neighbours,
+    }
+    return paths.get(name) or cli.commands[name]
+
+
+# Each held-out run writes its own folder, guarded before any data is loaded:
+HELD_OUT_FOLDERS = [
+    ("compare-event", "paths_ood/5min"),
+    ("compare-moments", "paths_ood/moments_end"),
+    ("moment-causes", "moment_causes_ood"),
+    ("moment-neighbours", "neighbours_ood_all"),
+    ("moment-pricing", "moment_pricing_ood_all"),
+    ("advice-outcome", "advice_outcome_ood_controllable_allmoments"),
+    ("feedback-report", "feedback_ood_all"),
+]
+
+
+@pytest.mark.parametrize(("name", "folder"), HELD_OUT_FOLDERS)
+def test_moment_steps_write_held_out_outputs_once(tmp_path, monkeypatch, name, folder):
+    """An ood output lands in its own folder and is never silently overwritten."""
+    import latent_trainer.evaluation.__main__ as evaluation_cli
+    import latent_trainer.paths.atlas_cli as atlas_cli
+    import latent_trainer.paths.compare.cli as compare_cli
+
+    for module in (evaluation_cli, atlas_cli, compare_cli):
+        monkeypatch.setattr(module, "OUTPUT_DIR", tmp_path)
+    results = tmp_path / "hpo" / "exp" / "final_results.json"
+    results.parent.mkdir(parents=True)
+    served = {"seed": 45, "checkpoint": "model.ckpt"}
+    results.write_text(json.dumps({"served": served, "runs": [served]}))
+    cache, splits = tmp_path / "cache.pt", tmp_path / "splits.json"
+    cache.write_text("")
+    splits.write_text("{}")
+    latents = tmp_path / "eval" / "exp" / "latents"
+    latents.mkdir(parents=True)
+    (latents / "train_s45.json").write_text("{}")
+    out_dir = tmp_path / "eval" / "exp" / folder
+    out_dir.mkdir(parents=True)
+    (out_dir / "run_info.json").write_text("{}")
+
+    args = ["--results", str(results), "--split", "ood"]
+    if name != "feedback-report":
+        args += ["--cache", str(cache), "--splits", str(splits)]
+    if name in ("moment-neighbours", "moment-pricing", "feedback-report"):
+        args += ["--tag", "all"]
+    if name == "advice-outcome":
+        args += ["--channels", "controllable", "--moments", "all"]
+    found = CliRunner().invoke(_command(name), args)
+    assert found.exit_code != 0
+    assert "once" in found.output, found.output

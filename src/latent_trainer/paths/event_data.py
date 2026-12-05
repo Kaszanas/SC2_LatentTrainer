@@ -23,9 +23,13 @@ import torch
 from sklearn.neighbors import KernelDensity
 
 from latent_trainer.evaluation.predict import _loader, load_event_model
-from latent_trainer.features.data_utils import collate_event_sequences, load_event_cache
+from latent_trainer.features.data_utils import collate_event_sequences
 from latent_trainer.features.event_transform import RACE_IDS
-from latent_trainer.features.type import EventSequenceDataset, EventSplit
+from latent_trainer.features.type import (
+    EventDataBundle,
+    EventSequenceDataset,
+    EventSplit,
+)
 from latent_trainer.models.event_guided_vae import at_ticks, last_pair_tick
 from latent_trainer.paths.adapter import (
     EventPathModel,
@@ -705,7 +709,9 @@ class EventRunContext:
 def run_event_comparison(
     *,
     checkpoint: Path,
-    cache_path: Path,
+    reference: EventDataBundle,
+    analysed_split: EventSplit,
+    dataset_path: Path,
     anchor_s: float,
     method_specs: Sequence[MethodSpec],
     n_samples: int,
@@ -716,14 +722,18 @@ def run_event_comparison(
     flow_model: LitOTFlowMatching | None = None,
 ) -> tuple[ComparisonReport, list[dict], dict[str, str]]:
     """
-    Run the paper's path methods on validation losers at one anchor time.
+    Run the paper's path methods on the losers of analysed games at one anchor.
 
     Parameters
     ----------
     checkpoint : Path
         Event model checkpoint.
-    cache_path : Path
-        ``events`` cache (validation: analysed games; train: reference).
+    reference : EventDataBundle
+        Main cache; its training games are the reference winners.
+    analysed_split : EventSplit
+        Games whose losers are analysed (val, test or ood).
+    dataset_path : Path
+        Cache file recorded in the report.
     anchor_s : float
         Anchor in game seconds.
     method_specs : Sequence[MethodSpec]
@@ -744,7 +754,7 @@ def run_event_comparison(
     Returns
     -------
     tuple[ComparisonReport, list[dict], dict[str, str]]
-        The report (``sample_idx`` is the row in the validation games at the
+        The report (``sample_idx`` is the row in the analysed games at the
         anchor), one record per analysed game (row, replay index, loser,
         races), and the channels never ranked as feedback with the reason.
 
@@ -758,18 +768,21 @@ def run_event_comparison(
 
     model = load_event_model(checkpoint, device)
     vae = model.model
-    bundle = load_event_cache(cache_path)
 
     print(f"Encoding games at {anchor_s:g} s...")
-    reference = encode_at_anchor(model, bundle.train, anchor_s, device)
-    analysed = encode_at_anchor(model, bundle.val, anchor_s, device)
+    reference_states = encode_at_anchor(model, reference.train, anchor_s, device)
+    analysed = encode_at_anchor(model, analysed_split, anchor_s, device)
     setup = prepare_anchor(
-        vae, bundle.train, ReferenceStates.from_anchor(reference), anchor_s, device
+        vae,
+        reference.train,
+        ReferenceStates.from_anchor(reference_states),
+        anchor_s,
+        device,
     )
     unranked = setup.unranked
     print(
-        f"  train: {len(reference.labels)} games, "
-        f"val: {len(analysed.labels)} games at the anchor"
+        f"  train: {len(reference_states.labels)} games, "
+        f"analysed: {len(analysed.labels)} games at the anchor"
     )
     print(
         f"  never ranked as feedback: {len(unranked)} of {len(setup.channels)} channels"
@@ -829,6 +842,6 @@ def run_event_comparison(
         results=tuple(results),
         seed=seed,
         model_path=checkpoint,
-        dataset_path=cache_path,
+        dataset_path=dataset_path,
     )
     return report, records, unranked
