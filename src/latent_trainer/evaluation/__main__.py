@@ -2322,6 +2322,14 @@ def moment_pricing(
     ),
 )
 @click.option(
+    "--tag",
+    default="",
+    help=(
+        "Tag of the moment-causes run whose moments are read (e.g. all, d4000); "
+        "with --moments all it only marks which moments were drawn."
+    ),
+)
+@click.option(
     "--splits",
     type=click.Path(exists=True, dir_okay=False, path_type=Path),
     default=DATA_DIR / "splits.json",
@@ -2340,6 +2348,7 @@ def advice_outcome(
     strategy_run: str,
     channels: str,
     moment_set: str,
+    tag: str,
     splits: Path,
     split: str,
     ood_parts: tuple[int, ...],
@@ -2382,6 +2391,9 @@ def advice_outcome(
     moment_set : str
         ``drawn`` moments, or ``all`` eligible ones (tuning moments excluded);
         the strategies only exist for the drawn ones.
+    tag : str
+        Tag of the ``moment-causes`` run whose moments are read; with
+        ``all`` moments it only marks the drawn ones, and may be missing.
     splits : Path
         Split manifest.
     split : str
@@ -2430,9 +2442,13 @@ def advice_outcome(
         "val": experiment_dir / "latents" / f"{split}_s{served}",
     }
     temperature_path = frozen_dir(experiment_dir, "calibration") / "temperature.json"
-    moments_path = split_dir(experiment_dir, "moment_causes", split) / "moments.parquet"
+    causes_dir = split_dir(experiment_dir, "moment_causes", split, tag)
+    moments_path = causes_dir / "moments.parquet"
     run_dir = split_dir(experiment_dir, "paths", split) / strategy_run
-    needed = [temperature_path, moments_path, run_dir / "report.pkl"]
+    needed = [temperature_path, run_dir / "report.pkl"]
+    # All moments come from the curves; Part A only marks the drawn ones:
+    if moment_set == "drawn" or moments_path.exists():
+        needed.append(moments_path)
     needed += [run_dir / "samples.csv"]
     needed += [stem.with_suffix(".json") for stem in stems.values()]
     for path in needed:
@@ -2476,19 +2492,24 @@ def advice_outcome(
                     }
                 )
             )
-    moments = pd.read_parquet(moments_path).assign(
-        drawn_idx=lambda frame: frame["sample_idx"]
-    )
-    if moment_set == "all":
+    if moment_set == "drawn":
+        moments = pd.read_parquet(moments_path).assign(
+            drawn_idx=lambda frame: frame["sample_idx"]
+        )
+    else:
         from latent_trainer.paths.compare.tune_event import MOMENT_KEY
 
         key = list(MOMENT_KEY)
         eligible, _, _ = select_split_moments(
             experiment_dir, split, served, 0, 0, anchor="end"
         )
-        moments = eligible.merge(
-            moments[[*key, "drawn_idx"]], on=key, how="left"
-        ).fillna({"drawn_idx": -1})
+        if moments_path.exists():
+            drawn = pd.read_parquet(moments_path)
+            drawn = drawn.assign(drawn_idx=drawn["sample_idx"])[[*key, "drawn_idx"]]
+            moments = eligible.merge(drawn, on=key, how="left")
+            moments = moments.fillna({"drawn_idx": -1})
+        else:
+            moments = eligible.assign(drawn_idx=-1)
         click.echo(
             f"All moments: {len(moments)} eligible after removing tuning ones, "
             f"{int((moments['drawn_idx'] >= 0).sum())} of them drawn"

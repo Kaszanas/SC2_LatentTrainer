@@ -22,6 +22,9 @@ GROUPS = ("data", "train", "architecture", "served", "seeds", "tables", "held_ou
 # Groups of 'all'; test and ood run only when named:
 ALL_GROUPS = GROUPS[:-1]
 OTHER_SEEDS = 4
+# GPU share a row needs at least. Peak of one training step on the 16
+# longest training games (2026-12-05): A1, A3 and J 4.4 GiB, A4 11.1 GiB.
+ROW_GPU_SHARE = {"A4": 0.5}
 
 TRAIN = "latent_trainer"
 FEATURES = "latent_trainer.features"
@@ -386,7 +389,8 @@ def _train_final(ctx: Context) -> list[Step]:
         "--experiment_name",
         ctx.experiment,
     )
-    args += ("--final", "--dataset_filename", ctx.cache.name, *_epochs(ctx))
+    args += ("--final", "--dataset_filename", ctx.cache.name)
+    args += ("--gpus_per_trial", str(ctx.gpus_per_trial), *_epochs(ctx))
     return [*steps, Run(TRAIN, args)]
 
 
@@ -435,7 +439,8 @@ def _ablation(row: str) -> Callable[[Context], list[Step]]:
             ctx.experiment,
         )
         args += ("--final", "--ablation", row, "--dataset_filename", ctx.cache.name)
-        args += ("--gpus_per_trial", str(ctx.gpus_per_trial), *_epochs(ctx))
+        share = max(ctx.gpus_per_trial, ROW_GPU_SHARE.get(row, 0.0))
+        args += ("--gpus_per_trial", str(share), *_epochs(ctx))
         return [Run(TRAIN, args)]
 
     return build
@@ -669,6 +674,8 @@ def _advice(split: str, tag: str, channel_sets: tuple[str, ...]) -> Callable:
         moments = "all" if tag == "all" else "drawn"
         common = (*results, *_io(ctx), "--split", split, "--moments", moments)
         common += ("--strategy_run", f"moments_end_{tag}")
+        if moments == "drawn":
+            common += ("--tag", tag)
         return [
             Run(EVALUATION, ("advice-outcome", *common, "--channels", channels))
             for channels in channel_sets

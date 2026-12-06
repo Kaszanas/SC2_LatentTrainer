@@ -149,6 +149,35 @@ def test_training_starts_from_the_frozen_config(tmp_path):
         stage.build(_ctx(tmp_path, frozen_config=None))
 
 
+def test_advice_reads_the_moments_its_parts_wrote(tmp_path):
+    """A drawn set names its Part A run; 'all' needs none (no draw marker)."""
+    ctx = _ctx(tmp_path)
+    _trained(ctx)
+    stages = {stage.name: stage for stage in all_stages()}
+    for name, tag in (("advice", None), ("test_advice", None), ("ood_advice", "d4000")):
+        for step in stages[name].build(ctx):
+            assert ("--tag" in step.args) == (tag is not None)
+            if tag:
+                assert step.args[step.args.index("--tag") + 1] == tag
+    parts = stages["ood_parts"].build(ctx)[0].args
+    assert parts[parts.index("--tag") + 1] == "d4000"
+
+
+def test_every_training_stage_passes_a_gpu_share(tmp_path):
+    """The final seeds and every row get the run's share; A4 at least 0.5."""
+    ctx = _ctx(tmp_path, frozen_config=None)
+    best = ctx.output / "hpo" / "event_v1" / "best_config.json"
+    best.parent.mkdir(parents=True)
+    best.write_text("{}")
+    shares = {}
+    for stage in all_stages():
+        if stage.name == "train_final" or stage.name.startswith("ablation_"):
+            args = stage.build(ctx)[-1].args
+            shares[stage.name] = args[args.index("--gpus_per_trial") + 1]
+    assert shares["train_final"] == "0.25" and shares["ablation_A0"] == "0.25"
+    assert shares["ablation_A4"] == "0.5" and len(shares) == 9
+
+
 def test_strategy_runs_use_each_seeds_flow_and_the_tuned_settings(tmp_path):
     """Every model seed runs with its own flow on the validation-tuned config."""
     ctx = _ctx(tmp_path)
