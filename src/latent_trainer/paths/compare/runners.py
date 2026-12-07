@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import time
 import traceback
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Protocol
 
 import numpy as np
@@ -23,6 +24,10 @@ from latent_trainer.paths.compare.metrics import (
 from latent_trainer.paths.compare.results import MethodSpec, PathRunResult
 from latent_trainer.paths.data import nearest_winning_target
 from latent_trainer.paths.feedback import compute_feedback
+from latent_trainer.paths.strategies.coordinate import (
+    path_coordinate_ascent,
+    path_staircase,
+)
 from latent_trainer.paths.strategies.gradient_ascent import path_gradient_ascent
 from latent_trainer.paths.strategies.linear import path_linear
 from latent_trainer.paths.strategies.neural_flow import path_neural_flow
@@ -32,6 +37,8 @@ if TYPE_CHECKING:
     from latent_trainer.paths.flow import LitOTFlowMatching
 
 _KNN_K = 5
+# Strategies whose paths keep their own number of points (corners):
+AXIS_STRATEGIES = ("coordinate_ascent", "staircase")
 
 
 class RunContext(Protocol):
@@ -79,6 +86,7 @@ def run_method(
     loss_latents: torch.Tensor,
     all_latents: torch.Tensor,
     win_kde: KernelDensity,
+    earlier: Mapping[str, np.ndarray] | None = None,
 ) -> PathRunResult:
     """
     Execute one path-charting method for one sample and collect all metrics.
@@ -107,6 +115,9 @@ def run_method(
         the winner latents).
     win_kde : KernelDensity
         KDE fitted to the winner latents.
+    earlier : Mapping[str, np.ndarray] | None
+        Paths already charted for this player, by method name; a staircase
+        reads its base's endpoint here, by default None.
 
     Returns
     -------
@@ -124,6 +135,7 @@ def run_method(
             loss_latents=loss_latents,
             all_latents=all_latents,
             win_kde=win_kde,
+            earlier=earlier,
         )
     except Exception:
         tb = traceback.format_exc()
@@ -170,6 +182,7 @@ def _run_method_inner(
     loss_latents: torch.Tensor,
     all_latents: torch.Tensor,
     win_kde: KernelDensity,
+    earlier: Mapping[str, np.ndarray] | None = None,
 ) -> PathRunResult:
     """
     Run one method for one game and compute all metrics, raising on failure.
@@ -195,6 +208,9 @@ def _run_method_inner(
         the winner latents).
     win_kde : KernelDensity
         KDE fitted to the winner latents.
+    earlier : Mapping[str, np.ndarray] | None
+        Paths already charted for this player, by method name; a staircase
+        reads its base's endpoint here, by default None.
 
     Returns
     -------
@@ -303,6 +319,35 @@ def _run_method_inner(
                     n_waypoints=n_steps,
                 )
 
+        case "coordinate_ascent":
+            p = spec.params
+            path_z_np = path_coordinate_ascent(
+                z_start=z_start_np[:sup_dim],
+                logit_fn=logit_fn,
+                score_fn=score_fn,
+                Z_ref=win_np[:, :sup_dim],
+                step=float(p.get("step", 0.1)),
+                max_steps=int(p.get("max_steps", 100)),
+                max_dims=int(p.get("max_dims", 4)),
+                density_weight=float(p.get("density_weight", 0.3)),
+                kde_bandwidth=float(p.get("kde_bandwidth", 0.5)),
+                convergence_threshold=float(p.get("convergence_threshold", 0.95)),
+                max_points=n_steps,
+                device=device,
+            )
+
+        case "staircase":
+            base = str(spec.params["base"])
+            if earlier is None or base not in earlier:
+                raise ValueError(f"{spec.name} needs {base} charted first")
+            path_z_np = path_staircase(
+                z_start=z_start_np[:sup_dim],
+                z_end=earlier[base][-1, :sup_dim],
+                score_fn=score_fn,
+                # Fits the run's number of points: (n - 1) / dims steps each.
+                steps_per_dim=max(1, (n_steps - 1) // sup_dim),
+            )
+
         case _:
             raise ValueError(f"Unknown strategy: {spec.strategy!r}")
 
@@ -314,8 +359,12 @@ def _run_method_inner(
         [path_z_np, np.tile(z_free, (len(path_z_np), 1))], axis=1
     )
 
-    # Ensure path has the expected number of waypoints
-    path_z_np = _ensure_waypoints(path_z_np, n_steps)
+    # Axis paths keep their own corners; the others get n_steps points:
+    if spec.strategy not in AXIS_STRATEGIES:
+        path_z_np = _ensure_waypoints(path_z_np, n_steps)
+    elif len(path_z_np) == 1:
+        # Already at the target: a two-point stay, as padded paths are.
+        path_z_np = np.repeat(path_z_np, 2, axis=0)
     alphas = np.linspace(0.0, 1.0, len(path_z_np))
 
     # P(win) curve

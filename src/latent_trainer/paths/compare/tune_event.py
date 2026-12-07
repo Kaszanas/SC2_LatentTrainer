@@ -186,6 +186,18 @@ def suggest_event_params(trial: optuna.Trial, spec: MethodSpec) -> dict:
             }
         case "neural_flow":
             return {"guidance_scale": trial.suggest_float("guidance_scale", 0.0, 2.0)}
+        case "coordinate_ascent":
+            return {
+                "target": "winners",
+                "step": trial.suggest_float("step", 0.02, 0.5, log=True),
+                "max_steps": trial.suggest_int("max_steps", 20, 300, log=True),
+                "max_dims": trial.suggest_int("max_dims", 1, 14),
+                "density_weight": trial.suggest_float("density_weight", 0.0, 1.0),
+            }
+        case "staircase":
+            raise ValueError(
+                f"{spec.name} follows {spec.params['base']}'s path; nothing to tune"
+            )
         case _:
             return dict(spec.params)
 

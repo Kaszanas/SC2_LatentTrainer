@@ -311,6 +311,84 @@ def test_the_papers_methods_run_on_the_event_model(setup):
         assert all(name.startswith(("t", "next")) for name in result.top_k_features_raw)
 
 
+def test_axis_strategies_run_on_the_event_model(setup):
+    """Coordinate ascent runs; a staircase needs its base and ends where it ends."""
+    _, model, anchored = setup
+    banks = matchup_banks(anchored, model.model.supervised_dim)
+    row = next(
+        row
+        for row in range(len(anchored.labels))
+        if (
+            int(anchored.race[row, int(anchored.labels[row])]),
+            int(anchored.race[row, 1 - int(anchored.labels[row])]),
+        )
+        in banks
+    )
+    player = int(anchored.labels[row])
+    ctx = EventRunContext(
+        chosen=row,
+        player_idx=player,
+        sample_z=anchored.mu[row, player],
+        opponent_z=anchored.mu[row, 1 - player],
+        model=_path_model(model, anchored, row, player),
+    )
+    bank = banks[(int(anchored.race[row, player]), int(anchored.race[row, 1 - player]))]
+    run = functools.partial(
+        run_method,
+        ctx=ctx,
+        n_steps=7,
+        top_k=5,
+        flow_model=None,
+        win_latents=bank.win,
+        loss_latents=bank.loss,
+        all_latents=bank.win,
+        win_kde=bank.kde,
+    )
+    sup = model.model.supervised_dim
+    base = run(
+        spec=MethodSpec("linear_centroid", "Linear", "linear", {"k_opponents": 1})
+    )
+    stair = MethodSpec(
+        "staircase_linear_centroid", "S", "staircase", {"base": "linear_centroid"}
+    )
+    assert "charted first" in str(run(spec=stair).error)
+
+    result = run(spec=stair, earlier={"linear_centroid": base.path_z})
+    assert result.error is None, result.error
+    np.testing.assert_allclose(result.path_z[-1], base.path_z[-1], rtol=1e-6)
+    assert result.p_win_curve[-1] == pytest.approx(base.p_win_curve[-1], abs=1e-6)
+    # (7 - 1) // 3 = 2 points per moved dim; free dims stay put:
+    assert len(result.path_z) <= 1 + 2 * sup
+    assert ((np.abs(np.diff(result.path_z, axis=0)) > 0).sum(axis=1) == 1).all()
+
+    climb = run(
+        spec=MethodSpec(
+            "coordinate_ascent",
+            "CA",
+            "coordinate_ascent",
+            {"max_steps": 20, "max_dims": 2},
+        )
+    )
+    assert climb.error is None, climb.error
+    assert 1 <= len(climb.path_z) <= 7
+    moved = np.flatnonzero(np.abs(climb.path_z[-1] - climb.path_z[0]) > 0)
+    assert len(moved) <= 2 and (moved < sup).all()
+
+    # Already past the target: no step, a two-point stay with finite metrics.
+    stay = run(
+        spec=MethodSpec(
+            "coordinate_ascent",
+            "CA",
+            "coordinate_ascent",
+            {"convergence_threshold": 0.0},
+        )
+    )
+    assert stay.error is None, stay.error
+    assert len(stay.path_z) == 2
+    assert stay.p_win_gain == 0.0
+    assert math.isfinite(stay.auc_p_win) and math.isfinite(stay.monotonicity)
+
+
 def test_feedback_ranks_by_training_sd_only_when_a_scale_is_given():
     """Raw ranking puts big-unit channels first; SD ranking compares like with like."""
     from latent_trainer.paths.feedback import compute_feedback

@@ -338,7 +338,16 @@ def cmd_tune(
     print(f"\nDone. Run: compare --config {output_config}")
 
 
-EVENT_METHODS = "linear_centroid,linear_nearest,optimal_transport,gradient_ascent"
+# Points per path of the event runs (axis paths keep their corners):
+N_STEPS = 60
+# Methods of the event runs; neural_flow and its staircase need a flow:
+EVENT_METHODS = ",".join(
+    s.name for s in DEFAULT_METHOD_SPECS if s.name != "neural_flow"
+)
+# Methods tune-event searches (staircases have nothing to tune):
+TUNED_METHODS = ",".join(
+    s.name for s in DEFAULT_METHOD_SPECS if s.strategy != "staircase"
+)
 
 
 def _with_flow(
@@ -378,7 +387,7 @@ def _with_flow(
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     flow = LitOTFlowMatching.load_from_checkpoint(flow_checkpoint, map_location=device)
     flow.eval()
-    if not any(s.requires_flow_checkpoint for s in method_specs):
+    if not any(s.name == "neural_flow" for s in method_specs):
         method_specs = [
             *method_specs,
             *(s for s in DEFAULT_METHOD_SPECS if s.name == "neural_flow"),
@@ -437,7 +446,7 @@ def _run_table(report) -> pd.DataFrame:
     help="Game minute of the analysed state (its last tick at or before it).",
 )
 @click.option("--n_samples", type=int, default=200, show_default=True)
-@click.option("--n_steps", type=int, default=20, show_default=True)
+@click.option("--n_steps", type=int, default=N_STEPS, show_default=True)
 @click.option("--top_k", type=int, default=10, show_default=True)
 @click.option("--seed", type=int, default=42, show_default=True)
 @click.option(
@@ -445,7 +454,7 @@ def _run_table(report) -> pd.DataFrame:
     type=str,
     default=EVENT_METHODS,
     show_default=True,
-    help="Comma-separated method names (neural_flow is not available yet).",
+    help="Comma-separated method names (neural_flow is added with --flow_checkpoint).",
 )
 @click.option(
     "--config",
@@ -660,7 +669,7 @@ def cmd_compare_event(
     help="end: the state just after the drop (how to recover); start: just before.",
 )
 @click.option("--n_samples", type=int, default=400, show_default=True)
-@click.option("--n_steps", type=int, default=20, show_default=True)
+@click.option("--n_steps", type=int, default=N_STEPS, show_default=True)
 @click.option("--top_k", type=int, default=10, show_default=True)
 @click.option("--seed", type=int, default=42, show_default=True)
 @click.option("--methods", type=str, default=EVENT_METHODS, show_default=True)
@@ -933,13 +942,13 @@ def cmd_compare_moments(
 @click.option(
     "--methods",
     type=str,
-    default="linear_centroid,linear_nearest,optimal_transport,gradient_ascent,neural_flow",
+    default=TUNED_METHODS,
     show_default=True,
 )
 @click.option("--n_moments", type=int, default=150, show_default=True)
 @click.option("--n_trials", type=int, default=30, show_default=True)
 @click.option("--penalty", type=float, default=2.0, show_default=True)
-@click.option("--n_steps", type=int, default=20, show_default=True)
+@click.option("--n_steps", type=int, default=N_STEPS, show_default=True)
 @click.option("--top_k", type=int, default=10, show_default=True)
 @click.option("--seed", type=int, default=7, show_default=True)
 @click.option(

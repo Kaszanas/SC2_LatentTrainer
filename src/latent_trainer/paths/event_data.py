@@ -461,7 +461,7 @@ def winner_target(vae, bank: MatchupBank) -> None:
 
 def gradient_ascent_for(spec: MethodSpec, bank: MatchupBank) -> MethodSpec:
     """
-    Fit a gradient-ascent spec to a bank when it asks for the winners' target.
+    Fit a gradient- or coordinate-ascent spec to a bank (the winners' target).
 
     With ``target: "winners"`` the ascent stops at the median P(win) of
     championship players in this situation (checked every step, quietly)
@@ -480,7 +480,8 @@ def gradient_ascent_for(spec: MethodSpec, bank: MatchupBank) -> MethodSpec:
     MethodSpec
         The spec to run for this player.
     """
-    if spec.strategy != "gradient_ascent" or spec.params.get("target") != "winners":
+    climbs = spec.strategy in ("gradient_ascent", "coordinate_ascent")
+    if not climbs or spec.params.get("target") != "winners":
         return spec
     params = {
         **spec.params,
@@ -662,7 +663,10 @@ def analyse_player(
             ),
         )
     results = []
-    for spec in method_specs:
+    earlier: dict[str, np.ndarray] = {}
+    # Staircases follow their base strategy's path, so they run last:
+    ordered = sorted(method_specs, key=lambda spec: spec.strategy == "staircase")
+    for spec in ordered:
         result = run_method(
             spec=gradient_ascent_for(spec, bank),
             ctx=ctx,
@@ -673,8 +677,11 @@ def analyse_player(
             loss_latents=bank.loss,
             all_latents=bank.win,
             win_kde=bank.kde,
+            earlier=earlier,
         )
         results.append(result)
+        if result.error is None:
+            earlier[spec.name] = result.path_z
         if result.error is not None and report_first_failure:
             print(f"  [first failure, {spec.name}]\n{result.error}")
     return results, bank
