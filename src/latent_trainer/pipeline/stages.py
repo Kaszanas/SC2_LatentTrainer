@@ -13,6 +13,8 @@ from pathlib import Path
 from latent_trainer.models.ablations import ABLATIONS
 
 FROZEN_CONFIG = Path(__file__).parent / "frozen" / "event_v1_best_config.json"
+# Chosen from validation and committed before the held-out run:
+HYPOTHESES = Path(__file__).parent / "frozen" / "path_geometry_hypotheses.json"
 AMATEUR_SOURCE = "H:/sc2ggset/sc2ggset_merged.json"
 AMATEUR_SHARDS = "cached_dataset_events_sc2ggset_merged_n100000_s42_part*.pt"
 BASELINE_ROW = "A1"
@@ -759,6 +761,47 @@ def _five_seeds(ctx: Context) -> list[Step]:
     ]
 
 
+def _path_geometry(split: str, tag: str) -> Callable[[Context], list[Step]]:
+    """
+    Return the builder of the path geometry of a split's strategy runs.
+
+    On validation every seed's runs are read and the outcome link is
+    exploratory; on a held-out split the served seed's runs are read and the
+    frozen hypotheses are tested.
+
+    Parameters
+    ----------
+    split : str
+        ``val``, ``test`` or ``ood``.
+    tag : str
+        Moment set of the outcome run: ``all`` or ``d<N>``.
+    """
+
+    def build(ctx: Context) -> list[Step]:
+        _, results = _served(ctx)
+        outcome = f"moments_end_{tag}"
+        args: tuple[str, ...] = (
+            "path-geometry",
+            *results,
+            "--cache",
+            str(ctx.cache),
+            "--split",
+            split,
+        )
+        args += ("--runs", f"5min,10min,moments_end,{outcome}")
+        args += ("--outcome_run", outcome)
+        args += ("--advice_run", _advice_name(split, tag, "controllable"))
+        if split == "val":
+            args += ("--seed_runs", "5min,10min,moments_end")
+        else:
+            if not HYPOTHESES.exists():
+                raise Pending(f"{HYPOTHESES} (freeze the hypotheses on validation)")
+            args += ("--hypotheses", str(HYPOTHESES))
+        return [Run(PATHS, args)]
+
+    return build
+
+
 def _held_out_predictions(split: str) -> Callable[[Context], list[Step]]:
     """
     Return the builder of a held-out split's first steps.
@@ -852,6 +895,7 @@ def _held_out(split: str, tag: str) -> list[Stage]:
         Stage(f"{split}_parts", group, _parts(split, tag)),
         Stage(f"{split}_advice", group, _advice(split, tag, ("controllable",))),
         Stage(f"{split}_feedback", group, _feedback(split, tag)),
+        Stage(f"{split}_path_geometry", group, _path_geometry(split, tag)),
     ]
     if split == "test":
         stages.insert(1, Stage("test_interpret", group, _interpret("test")))
@@ -903,6 +947,7 @@ def all_stages(rows: tuple[str, ...] = tuple(ABLATIONS)) -> list[Stage]:
         ]
     stages += [
         Stage("strategies_5seed", "seeds", _five_seeds),
+        Stage("path_geometry", "seeds", _path_geometry("val", "all")),
         Stage("tables", "tables", _tables),
         *_held_out("test", "all"),
         *_held_out("ood", f"d{OOD_DRAW}"),

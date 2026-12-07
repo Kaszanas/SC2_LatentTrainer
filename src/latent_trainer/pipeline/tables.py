@@ -44,6 +44,12 @@ PAPER_TABLES = (
         "{exp}/feedback_val_all/confidence_vs_outcome.csv",
     ),
     ("Feedback examples", "{exp}/feedback_val_all/examples.md"),
+    ("Path geometry per strategy", "{exp}/path_geometry_val/summary.csv"),
+    ("Path geometry, 5 seeds", "{exp}/path_geometry_val/summary_seeds.csv"),
+    (
+        "Path geometry vs real outcome",
+        "{exp}/path_geometry_val/outcome_interaction.csv",
+    ),
     ("Test: overall", "{exp}/test/tables/overall.csv"),
     ("Test: readability per minute", "{exp}/test/tables/readability.csv"),
     ("Test: calibration", "{exp}/test/tables/calibration.csv"),
@@ -56,12 +62,14 @@ PAPER_TABLES = (
         "Test: advice test",
         "{exp}/advice_outcome_test_controllable_allmoments/summary.csv",
     ),
+    ("Test: frozen path hypotheses", "{exp}/path_geometry_test/confirm.csv"),
     ("Amateurs: overall", "{exp}/ood/tables/overall.csv"),
     ("Amateurs: readability per minute", "{exp}/ood/tables/readability.csv"),
     ("Amateurs: calibration", "{exp}/ood/tables/calibration.csv"),
     ("Amateurs: moments", "{exp}/moments_ood/tables/summary.csv"),
     ("Amateurs: feedback", "{exp}/feedback_ood_d4000/summary.csv"),
     ("Amateurs: advice test", "{exp}/advice_outcome_ood_controllable/summary.csv"),
+    ("Amateurs: frozen path hypotheses", "{exp}/path_geometry_ood/confirm.csv"),
 )
 
 

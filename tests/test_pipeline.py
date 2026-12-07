@@ -74,6 +74,7 @@ def test_stages_run_in_dependency_order():
         "seed_1_flow",
         "seed_1_paths",
         "strategies_5seed",
+        "path_geometry",
         "tables",
         "test_predictions",
         "ood_feedback",
@@ -285,8 +286,38 @@ def _click_command(step):
     return group.commands[step.args[0]], list(step.args[1:])
 
 
-def test_every_generated_command_parses(tmp_path):
+def test_path_geometry_tests_frozen_hypotheses_only_on_held_out(tmp_path, monkeypatch):
+    """Validation reads every seed; test waits for, then tests, the frozen list."""
+    import latent_trainer.pipeline.stages as stages_module
+
+    ctx = _ctx(tmp_path)
+    _trained(ctx)
+    stages = {stage.name: stage for stage in all_stages()}
+    val = stages["path_geometry"].build(ctx)[0].args
+    assert "--seed_runs" in val and "--hypotheses" not in val
+    assert val[val.index("--advice_run") + 1] == (
+        "advice_outcome_val_controllable_allmoments"
+    )
+    frozen = tmp_path / "hypotheses.json"
+    monkeypatch.setattr(stages_module, "HYPOTHESES", frozen)
+    with pytest.raises(Pending, match="hypotheses"):
+        stages["test_path_geometry"].build(ctx)
+    frozen.write_text("{}")
+    test = stages["test_path_geometry"].build(ctx)[0].args
+    assert test[test.index("--hypotheses") + 1] == str(frozen)
+    assert "--seed_runs" not in test
+    ood = stages["ood_path_geometry"].build(ctx)[0].args
+    assert ood[ood.index("--outcome_run") + 1] == "moments_end_d4000"
+    assert ood[ood.index("--advice_run") + 1] == "advice_outcome_ood_controllable"
+
+
+def test_every_generated_command_parses(tmp_path, monkeypatch):
     """Each stage's commands name existing options of the real CLIs."""
+    import latent_trainer.pipeline.stages as stages_module
+
+    frozen = tmp_path / "hypotheses.json"
+    frozen.write_text("{}")
+    monkeypatch.setattr(stages_module, "HYPOTHESES", frozen)
     ctx = _ctx(tmp_path)
     ctx.cache.write_text("")
     ctx.splits.write_text("{}")

@@ -2666,6 +2666,8 @@ def advice_outcome(
     pd.DataFrame(comparisons).to_csv(out_dir / "vs_population.csv", index=False)
     pd.concat(terciles).to_csv(out_dir / "terciles.csv", index=False)
     states.to_parquet(out_dir / "states.parquet")
+    # Advice vectors per state, rows as in states.parquet (read by path-geometry):
+    np.savez_compressed(out_dir / "advice.npz", **arrays)
     style.apply_style()
     style.save_figure(plot_coefficients(summary), out_dir / "figures", "coefficients")
     (out_dir / "run_info.json").write_text(
