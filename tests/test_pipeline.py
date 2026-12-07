@@ -70,6 +70,7 @@ def test_stages_run_in_dependency_order():
         "strategies",
         "parts",
         "advice",
+        "staircase_order",
         "feedback",
         "seed_1_flow",
         "seed_1_paths",

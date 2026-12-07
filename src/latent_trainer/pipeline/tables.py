@@ -38,6 +38,8 @@ PAPER_TABLES = (
         "Real-outcome advice test (all channels)",
         "{exp}/advice_outcome_val_allmoments/summary.csv",
     ),
+    ("Staircase first step vs others", "{exp}/staircase_order_val/compare.csv"),
+    ("Staircase first step: verdict", "{exp}/staircase_order_val/verdict.csv"),
     ("Feedback confidence mix", "{exp}/feedback_val_all/summary.csv"),
     (
         "Confidence vs real outcome",

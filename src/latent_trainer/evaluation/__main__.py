@@ -2712,6 +2712,390 @@ def advice_outcome(
     click.echo(f"Done. Outputs in {out_dir}/")
 
 
+@cli.command("staircase-order")
+@click.option(
+    "--results",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    required=True,
+    help="final_results.json of the experiment.",
+)
+@click.option(
+    "--cache",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=DATA_DIR / "cached_dataset_events.pt",
+    show_default=True,
+)
+@click.option(
+    "--splits",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=DATA_DIR / "splits.json",
+    show_default=True,
+)
+@click.option(
+    "--advice_run",
+    default="",
+    help=(
+        "advice-outcome folder whose moment states are read "
+        "(default advice_outcome_<split>_controllable_allmoments)."
+    ),
+)
+@click.option(
+    "--windows",
+    default="120,60",
+    show_default=True,
+    help="Windows after the anchor, in seconds; each is scored on the same states.",
+)
+@click.option("--n_boot", type=int, default=500, show_default=True)
+@click.option("--seed", type=int, default=42, show_default=True)
+@split_options
+def staircase_order(
+    results: Path,
+    cache: Path,
+    splits: Path,
+    advice_run: str,
+    windows: str,
+    n_boot: int,
+    seed: int,
+    split: str,
+    ood_parts: tuple[int, ...],
+    force: bool,
+) -> None:
+    """
+    Test whether the dim a staircase fixes first predicts real wins.
+
+    Every step of each staircase path is turned into advice on its own (the
+    start with only that dim moved to the endpoint, decoded at the next tick)
+    and scored like advice-outcome: ``won ~ logit_p + alignment`` with the
+    player's real change over each window. The greedy first step is compared
+    with a random later step, the dim with the biggest move, the last step and
+    the whole advice (paired, games resampled).
+
+    Parameters
+    ----------
+    results : Path
+        ``final_results.json`` of the experiment.
+    cache : Path
+        Events cache the models were trained on.
+    splits : Path
+        Split manifest.
+    advice_run : str
+        advice-outcome folder with the moment states and the strategy run.
+    windows : str
+        Comma-separated windows in seconds.
+    n_boot : int
+        Bootstrap resamples of games.
+    seed : int
+        Seed of the random steps, shuffles and bootstrap.
+    split : str
+        ``val``, ``test`` or ``ood``.
+    ood_parts : tuple[int, ...]
+        Amateur shards; the same as the latent export.
+    force : bool
+        Overwrite a test or ``ood`` output.
+
+    Raises
+    ------
+    click.ClickException
+        If an input is missing or the run has no staircase paths.
+    """
+    import pickle
+
+    import numpy as np
+
+    from latent_trainer.evaluation.advice_outcome import (
+        advise_states,
+        alignment,
+        build_population,
+        decode_next,
+        shuffled_partner,
+    )
+    from latent_trainer.evaluation.staircase_order import (
+        VERSIONS,
+        score_method,
+        step_advice,
+        step_order,
+        verdict,
+        version_ranks,
+    )
+    from latent_trainer.paths.latents import TickLatents
+    from latent_trainer.paths.neighbours import StateCache
+
+    info = json.loads(results.read_text())
+    served = int(info["served"]["seed"])
+    experiment_dir = OUTPUT_DIR / "eval" / results.parent.name
+    out_dir = split_dir(experiment_dir, "staircase_order", split)
+    guard(out_dir, split, force)
+    advice_dir = experiment_dir / (
+        advice_run or f"advice_outcome_{split}_controllable_allmoments"
+    )
+    needed = [advice_dir / name for name in ("states.parquet", "run_info.json")]
+    advice_info = (
+        json.loads(needed[1].read_text())
+        if needed[1].exists()
+        else {"strategy_run": ""}
+    )
+    run_dir = split_dir(experiment_dir, "paths", split) / advice_info["strategy_run"]
+    stems = {
+        "train": experiment_dir / "latents" / f"train_s{served}",
+        "val": experiment_dir / "latents" / f"{split}_s{served}",
+    }
+    needed += [
+        advice_dir / "advice.npz",
+        run_dir / "report.pkl",
+        run_dir / "samples.csv",
+    ]
+    needed += [stem.with_suffix(".json") for stem in stems.values()]
+    for path in needed:
+        if not path.exists():
+            raise click.ClickException(f"{path} missing.")
+    window_list = [float(w) for w in windows.split(",")]
+    rng = np.random.default_rng(seed)
+
+    click.echo("Loading latents, cache and model ...")
+    train, val = TickLatents.load(stems["train"]), TickLatents.load(stems["val"])
+    train_cache = StateCache(train)
+    data = load_split(results, cache, splits, split, ood_parts)
+    check_sources(stems["val"].with_suffix(".json"), data)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = load_event_model(info["served"]["checkpoint"], device)
+    vae = cast(suEventGuidedVAE, model.model)
+    kept = list(vae.transform.output_names)
+    names = list(advice_info["channels"])
+    raw_index = {name: i for i, name in enumerate(data.reference.stat_channel_names)}
+    channels = np.array([raw_index[name] for name in names])
+    kept_index = np.array([kept.index(name) for name in names])
+    max_rank = int(vae.supervised_dim)
+
+    # Moment states of the advice run (each has a future of its full window):
+    all_states = pd.read_parquet(needed[0])
+    moment_rows = np.flatnonzero(all_states["anchor_set"].to_numpy() == "moments")
+    states = all_states.iloc[moment_rows].reset_index(drop=True)
+    states = states[
+        ["anchor_set", "sample_idx", "start_s", "anchor_s", "row", "game", "player"]
+        + ["won", "logit_p"]
+    ]
+    if any(w > float(advice_info["window_s"]) for w in window_list):
+        raise click.ClickException(
+            f"windows must not exceed the advice run's {advice_info['window_s']} s."
+        )
+
+    # Step advice of every staircase at its moment (the same for every window):
+    report = pickle.loads((run_dir / "report.pkl").read_bytes())
+    samples = pd.read_csv(run_dir / "samples.csv").set_index("sample_idx")
+    race_of = samples["race"]
+    at_key = {
+        (int(g), int(p), round(float(t), 3)): i
+        for i, g, p, t in zip(
+            states.index, states["game"], states["player"], states["start_s"]
+        )
+    }
+    position = {
+        int(idx): at_key[key]
+        for idx, key in zip(
+            samples.index,
+            zip(
+                samples["game"].astype(int),
+                samples["player"].astype(int),
+                samples["start_s"].astype(float).round(3),
+            ),
+        )
+        if key in at_key
+    }
+    methods = [
+        name
+        for name in dict.fromkeys(r.method_name for r in report.results)
+        if name.startswith("staircase_")
+    ]
+    if not methods:
+        raise click.ClickException(f"No staircase paths in {run_dir}.")
+    n, n_channels = len(states), len(names)
+    advice = {
+        method: {v: np.full((n, n_channels), np.nan) for v in VERSIONS}
+        for method in methods
+    }
+    ranked = {method: np.full((n, max_rank, n_channels), np.nan) for method in methods}
+    steps_rows = []
+    started = time.time()
+    for result in report.results:
+        method = result.method_name
+        i = position.get(int(result.sample_idx))
+        if method not in advice or i is None or result.error is not None:
+            continue
+        path_z = np.asarray(result.path_z, dtype=float)
+        order = step_order(path_z)
+        if len(order) == 0:
+            continue
+        anchor_s = float(states.at[i, "anchor_s"])
+        race = int(race_of[int(result.sample_idx)])
+
+        def decode(z: np.ndarray, a: float = anchor_s, r: int = race) -> np.ndarray:
+            return decode_next(vae, z, a, r)[:, kept_index]
+
+        steps, full = step_advice(decode, path_z[0], path_z[-1], order)
+        ranks = version_ranks(order, path_z[0], path_z[-1], rng)
+        for version, rank in ranks.items():
+            if rank >= 0:
+                advice[method][version][i] = steps[rank]
+        advice[method]["full"][i] = full
+        ranked[method][i, : len(order)] = steps[:max_rank]
+        steps_rows.append(
+            {
+                "state": i,
+                "game": int(states.at[i, "game"]),
+                "player": int(states.at[i, "player"]),
+                "start_s": float(states.at[i, "start_s"]),
+                "method": method,
+                "n_dims": len(order),
+                "order": " ".join(map(str, order)),
+                "first_dim": int(order[0]),
+                "largest_dim": int(order[ranks["largest"]]),
+                "random_rank": ranks["random"] + 1 if ranks["random"] >= 0 else -1,
+            }
+        )
+    steps_table = pd.DataFrame(steps_rows)
+    click.echo(
+        f"Step advice for {len(steps_table)} staircase paths on {n} moment states "
+        f"in {time.time() - started:.0f} s"
+    )
+
+    summary_rows, compare_rows, rank_rows, verdict_rows, frames = [], [], [], [], []
+    saved = np.load(advice_dir / "advice.npz")
+    for window_s in window_list:
+        populations: dict[float, object] = {}
+
+        def population_at(
+            anchor_s: float, w: float = window_s, memo: dict = populations
+        ):
+            if anchor_s not in memo:
+                memo[anchor_s] = build_population(
+                    train, train_cache, data.reference.train, anchor_s, w, channels
+                )
+            return memo[anchor_s]
+
+        started = time.time()
+        window_states, arrays = advise_states(
+            states,
+            val,
+            data.data,
+            population_at,
+            channels,
+            window_s,
+            k=int(advice_info["k"]),
+        )
+        click.echo(
+            f"Window {window_s:g} s: observed change and A over "
+            f"{len(populations)} anchors in {time.time() - started:.0f} s"
+        )
+        if window_s == float(advice_info["window_s"]):
+            # Same rows and window as the advice run: its saved change must match.
+            gap = np.nanmax(np.abs(arrays["observed"] - saved["observed"][moment_rows]))
+            click.echo(f"  max difference from the advice run's change: {gap:.3g}")
+        observed, scale = arrays["observed"], arrays["scale"]
+
+        def align(
+            vectors: np.ndarray,
+            partner: np.ndarray | None = None,
+            observed: np.ndarray = observed,
+            scale: np.ndarray = scale,
+        ) -> list:
+            rows = range(n) if partner is None else partner
+            return [
+                alignment(observed[i], vectors[j], scale[i]) if j >= 0 else np.nan
+                for i, j in zip(range(n), rows)
+            ]
+
+        group = (
+            (window_states["anchor_s"] // window_s).astype(int).astype(str)
+            + "|"
+            + window_states["race"].astype(str)
+            + "|"
+            + window_states["opponent"].astype(str)
+        ).to_numpy()
+        games = window_states["game"].to_numpy()
+        base = window_states[["game", "player", "start_s", "won", "logit_p"]].copy()
+        base["align_A"] = align(arrays["A"])
+        for method in methods:
+            frame = base.copy()
+            # Shuffle partners: same time bucket and matchup, rows with advice:
+            has = np.flatnonzero(np.isfinite(advice[method]["full"]).any(axis=1))
+            partner = np.full(n, -1)
+            found = shuffled_partner(group[has], games[has], rng)
+            partner[has[found >= 0]] = has[found[found >= 0]]
+            for version in VERSIONS:
+                frame[f"align_{version}"] = align(advice[method][version])
+                frame[f"null_{version}"] = align(advice[method][version], partner)
+            for rank in range(max_rank):
+                frame[f"align_rank{rank + 1}"] = align(ranked[method][:, rank])
+            summary, compare, by_rank = score_method(frame, max_rank, rng, n_boot)
+            tag = {"window_s": window_s, "method": method}
+            summary_rows += [tag | row for row in summary]
+            compare_rows += [tag | row for row in compare]
+            rank_rows += [tag | row for row in by_rank]
+            picks = steps_table[steps_table["method"] == method]
+            verdict_rows.append(
+                tag
+                | verdict(pd.DataFrame(compare))
+                | {
+                    "n_paths": len(picks),
+                    "share_first_is_largest": float(
+                        (picks["first_dim"] == picks["largest_dim"]).mean()
+                    ),
+                }
+            )
+            frames.append(frame.assign(window_s=window_s, method=method))
+
+    # First dims agreeing across the staircases of a state:
+    firsts = steps_table.pivot_table(
+        index="state", columns="method", values="first_dim", aggfunc="first"
+    ).dropna()
+    same_first = float((firsts.nunique(axis=1) == 1).mean()) if len(firsts) else 0.0
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    summary_table = pd.DataFrame(summary_rows)
+    compare_table = pd.DataFrame(compare_rows)
+    verdict_table = pd.DataFrame(verdict_rows)
+    summary_table.to_csv(out_dir / "summary.csv", index=False)
+    compare_table.to_csv(out_dir / "compare.csv", index=False)
+    pd.DataFrame(rank_rows).to_csv(out_dir / "by_rank.csv", index=False)
+    verdict_table.to_csv(out_dir / "verdict.csv", index=False)
+    steps_table.to_csv(out_dir / "steps.csv", index=False)
+    pd.concat(frames, ignore_index=True).to_parquet(out_dir / "per_state.parquet")
+    (out_dir / "run_info.json").write_text(
+        json.dumps(
+            {
+                "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "results": str(results),
+                "split": split,
+                "sources": data.sources,
+                "advice_run": advice_dir.name,
+                "strategy_run": advice_info["strategy_run"],
+                "windows": window_list,
+                "n_boot": n_boot,
+                "seed": seed,
+                "methods": methods,
+                "channels": names,
+                "share_same_first_dim": same_first,
+                "pass_rule": (
+                    "first minus random: interval above 0; first minus largest: "
+                    "interval reaching above 0"
+                ),
+            },
+            indent=2,
+        )
+    )
+    with pd.option_context("display.width", 220, "display.max_columns", 30):
+        columns = ["window_s", "method", "version", "n", "coef", "coef_low"]
+        columns += ["coef_high", "coef_minus_shuffled_low"]
+        click.echo("\nAlignment coefficient per version:")
+        click.echo(summary_table[columns].round(3).to_string())
+        click.echo("\nFirst step minus the others (paired, 95% interval):")
+        click.echo(compare_table.round(3).to_string())
+        click.echo("\nVerdict (rule fixed before the run):")
+        click.echo(verdict_table.round(3).to_string())
+    click.echo(f"\nSame first dim across all staircases: {same_first:.0%} of states")
+    click.echo(f"Done. Outputs in {out_dir}/")
+
+
 @cli.command("tail-check")
 @click.option(
     "--cache",

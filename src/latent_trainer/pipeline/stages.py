@@ -686,6 +686,21 @@ def _advice(split: str, tag: str, channel_sets: tuple[str, ...]) -> Callable:
     return build
 
 
+def _staircase_order(ctx: Context) -> list[Step]:
+    """
+    Test the staircases' first step against real outcomes (validation).
+
+    Parameters
+    ----------
+    ctx : Context
+        Paths and settings.
+    """
+    _, results = _served(ctx)
+    args = ("staircase-order", *results, *_io(ctx), "--split", "val")
+    args += ("--advice_run", _advice_name("val", "all", "controllable"))
+    return [Run(EVALUATION, args)]
+
+
 def _feedback(split: str, tag: str) -> Callable[[Context], list[Step]]:
     """
     Return the builder of the feedback report on a split.
@@ -938,6 +953,7 @@ def all_stages(rows: tuple[str, ...] = tuple(ABLATIONS)) -> list[Stage]:
         ),
         Stage("parts", "served", _parts("val", "all")),
         Stage("advice", "served", _advice("val", "all", ("controllable", "all"))),
+        Stage("staircase_order", "served", _staircase_order),
         Stage("feedback", "served", _feedback("val", "all")),
     ]
     for rank in range(1, OTHER_SEEDS + 1):
