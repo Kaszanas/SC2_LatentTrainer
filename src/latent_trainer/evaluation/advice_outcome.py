@@ -582,6 +582,7 @@ def compare_sources(
     second: str,
     rng: np.random.Generator,
     n_boot: int = N_BOOT,
+    keep_boot: bool = False,
 ) -> dict:
     """
     Paired comparison of two sources' alignment coefficients.
@@ -596,11 +597,13 @@ def compare_sources(
         Source of the bootstrap.
     n_boot : int
         Bootstrap resamples of games, by default 500.
+    keep_boot : bool
+        Also return the bootstrap differences (``boot``), by default False.
 
     Returns
     -------
     dict
-        ``n, diff`` and its 95% interval.
+        ``n, diff`` and its 95% interval; with ``keep_boot``, ``boot``.
     """
     data = frame.dropna(subset=[first, second]).reset_index(drop=True)
     games = data["game"].to_numpy()
@@ -614,12 +617,15 @@ def compare_sources(
 
     boots = [diff(resample_games(games, rng)) for _ in range(n_boot)]
     low, high = _interval(boots)
-    return {
+    out = {
         "n": len(data),
         "diff": diff(np.arange(len(data))),
         "low": low,
         "high": high,
     }
+    if keep_boot:
+        out["boot"] = np.array(boots)
+    return out
 
 
 def tercile_table(frame: pd.DataFrame, column: str) -> pd.DataFrame:

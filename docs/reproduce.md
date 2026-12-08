@@ -77,12 +77,29 @@ result of the hyperparameter search, so the search is not repeated (section 7).
 | served | `selected_probes` | Runs only if a variant replaced the baseline |
 | served | `tail_check`, `interpret_val` | Readability of the game's tail; attribution checks |
 | served | `flow`, `tune` | Train the flow on the served model's latents; tune every strategy on held-aside validation moments |
-| served | `strategies` | Strategies at 5 min, 10 min, 400 drawn moments, and every moment |
+| served | `strategies` | Strategies at 5 min, 10 min, 400 drawn moments, and every moment: linear (centroid, k-NN), OT, gradient ascent, flow, coordinate ascent, and a staircase of each of the first five; 60 points per path |
 | served | `parts`, `advice`, `feedback` | Causes (A), neighbours (C), pricing (B), the real-outcome advice test, the feedback report |
+| served | `staircase_order` | Each staircase step as advice on its own, scored against real outcomes over 2 and 1 min |
 | seeds | `seed_<k>_flow`, `seed_<k>_paths` | The same strategies with each of the other 4 seeds, each with its own flow |
 | seeds | `strategies_5seed` | Mean ± std over the 5 seeds |
+| seeds | `path_geometry` | Shape, focus and personalisation of every path, and their link with real outcomes |
 | tables | `tables` | Collect the paper tables into `output/paper/` |
-| held_out | `test_*`, `ood_*`, `held_out_tables` | The same evaluation on the test split and on the amateur games, with every setting fixed on validation |
+| held_out | `test_*`, `ood_*`, `held_out_tables` | The same evaluation on the test split and on the amateur games, with every setting fixed on validation; `*_path_geometry` and `*_staircase_order` test the frozen hypotheses |
+
+**Frozen hypotheses.** The claims tested on held-out data are fixed on
+validation and committed before the held-out run:
+
+- `src/latent_trainer/pipeline/frozen/path_geometry_hypotheses.json`: a more
+  focused latent move goes with advice that predicts real wins more strongly
+  (gradient ascent and coordinate ascent);
+- `src/latent_trainer/pipeline/frozen/staircase_order_hypotheses.json`: the
+  flow staircase's first step predicts real wins better than its last step
+  (2-minute window). Chosen after the rule fixed in advance mostly failed on
+  validation.
+
+Each file is tested one-sided with a game bootstrap, Holm-adjusted within the
+file. The held-out commands refuse a file that is not committed or differs from
+its commit, and record the commit in their `run_info.json`.
 
 Runtimes come from the done-markers of the clean run (`seconds` in
 `output/pipeline/<stage>.json`).

@@ -65,6 +65,7 @@ PAPER_TABLES = (
         "{exp}/advice_outcome_test_controllable_allmoments/summary.csv",
     ),
     ("Test: frozen path hypotheses", "{exp}/path_geometry_test/confirm.csv"),
+    ("Test: frozen staircase hypothesis", "{exp}/staircase_order_test/confirm.csv"),
     ("Amateurs: overall", "{exp}/ood/tables/overall.csv"),
     ("Amateurs: readability per minute", "{exp}/ood/tables/readability.csv"),
     ("Amateurs: calibration", "{exp}/ood/tables/calibration.csv"),
@@ -72,6 +73,10 @@ PAPER_TABLES = (
     ("Amateurs: feedback", "{exp}/feedback_ood_d4000/summary.csv"),
     ("Amateurs: advice test", "{exp}/advice_outcome_ood_controllable/summary.csv"),
     ("Amateurs: frozen path hypotheses", "{exp}/path_geometry_ood/confirm.csv"),
+    (
+        "Amateurs: frozen staircase hypothesis",
+        "{exp}/staircase_order_ood/confirm.csv",
+    ),
 )
 
 

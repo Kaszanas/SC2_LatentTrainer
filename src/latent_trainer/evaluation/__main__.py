@@ -2747,6 +2747,12 @@ def advice_outcome(
 )
 @click.option("--n_boot", type=int, default=500, show_default=True)
 @click.option("--seed", type=int, default=42, show_default=True)
+@click.option(
+    "--hypotheses",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=None,
+    help="Frozen hypotheses (committed JSON); required on test and ood.",
+)
 @split_options
 def staircase_order(
     results: Path,
@@ -2756,6 +2762,7 @@ def staircase_order(
     windows: str,
     n_boot: int,
     seed: int,
+    hypotheses: Path | None,
     split: str,
     ood_parts: tuple[int, ...],
     force: bool,
@@ -2786,6 +2793,8 @@ def staircase_order(
         Bootstrap resamples of games.
     seed : int
         Seed of the random steps, shuffles and bootstrap.
+    hypotheses : Path | None
+        Frozen hypotheses to test (one-sided, Holm); required off validation.
     split : str
         ``val``, ``test`` or ``ood``.
     ood_parts : tuple[int, ...]
@@ -2796,7 +2805,8 @@ def staircase_order(
     Raises
     ------
     click.ClickException
-        If an input is missing or the run has no staircase paths.
+        If an input is missing, the run has no staircase paths, or the
+        hypotheses are missing off validation or not committed.
     """
     import pickle
 
@@ -2811,12 +2821,15 @@ def staircase_order(
     )
     from latent_trainer.evaluation.staircase_order import (
         VERSIONS,
+        confirm,
+        read_hypotheses,
         score_method,
         step_advice,
         step_order,
         verdict,
         version_ranks,
     )
+    from latent_trainer.paths.compare.geometry import frozen_record
     from latent_trainer.paths.latents import TickLatents
     from latent_trainer.paths.neighbours import StateCache
 
@@ -2825,6 +2838,16 @@ def staircase_order(
     experiment_dir = OUTPUT_DIR / "eval" / results.parent.name
     out_dir = split_dir(experiment_dir, "staircase_order", split)
     guard(out_dir, split, force)
+    # Off validation the run tests the frozen hypotheses, committed beforehand:
+    if split != "val" and hypotheses is None:
+        raise click.ClickException(f"--hypotheses is required on {split}.")
+    frozen, record = None, None
+    if hypotheses is not None:
+        try:
+            frozen = read_hypotheses(hypotheses)
+            record = frozen_record(hypotheses)
+        except ValueError as error:
+            raise click.ClickException(str(error)) from error
     advice_dir = experiment_dir / (
         advice_run or f"advice_outcome_{split}_controllable_allmoments"
     )
@@ -3059,7 +3082,15 @@ def staircase_order(
     pd.DataFrame(rank_rows).to_csv(out_dir / "by_rank.csv", index=False)
     verdict_table.to_csv(out_dir / "verdict.csv", index=False)
     steps_table.to_csv(out_dir / "steps.csv", index=False)
-    pd.concat(frames, ignore_index=True).to_parquet(out_dir / "per_state.parquet")
+    per_state = pd.concat(frames, ignore_index=True)
+    per_state.to_parquet(out_dir / "per_state.parquet")
+    confirmed = None
+    if frozen is not None:
+        try:
+            confirmed = confirm(per_state, frozen, rng, n_boot)
+        except ValueError as error:
+            raise click.ClickException(str(error)) from error
+        confirmed.to_csv(out_dir / "confirm.csv", index=False)
     (out_dir / "run_info.json").write_text(
         json.dumps(
             {
@@ -3075,6 +3106,8 @@ def staircase_order(
                 "methods": methods,
                 "channels": names,
                 "share_same_first_dim": same_first,
+                "hypotheses": str(hypotheses) if hypotheses else None,
+                "hypotheses_commit": record,
                 "pass_rule": (
                     "first minus random: interval above 0; first minus largest: "
                     "interval reaching above 0"
@@ -3092,6 +3125,9 @@ def staircase_order(
         click.echo(compare_table.round(3).to_string())
         click.echo("\nVerdict (rule fixed before the run):")
         click.echo(verdict_table.round(3).to_string())
+        if confirmed is not None:
+            click.echo("\nFrozen hypotheses (one-sided, Holm):")
+            click.echo(confirmed.round(4).to_string())
     click.echo(f"\nSame first dim across all staircases: {same_first:.0%} of states")
     click.echo(f"Done. Outputs in {out_dir}/")
 

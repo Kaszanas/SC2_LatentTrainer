@@ -2,6 +2,7 @@
 
 import numpy as np
 import pandas as pd
+import pytest
 import torch
 
 from latent_trainer.evaluation.staircase_order import (
@@ -109,3 +110,37 @@ def test_a_random_step_that_drives_the_outcome_fails():
     )
     result = verdict(pd.DataFrame(compare))
     assert not result["beats_random"] and not result["passes"]
+
+
+def test_read_hypotheses_checks_the_entries(tmp_path):
+    """Entries need known versions and a sign; signs become +1/-1."""
+    from latent_trainer.evaluation.staircase_order import read_hypotheses
+
+    good = tmp_path / "good.json"
+    good.write_text(
+        '{"hypotheses": [{"method": "staircase_neural_flow", "first": "first", '
+        '"second": "last", "window_s": 120, "sign": "+"}]}'
+    )
+    assert read_hypotheses(good)[0]["sign"] == 1
+    bad = tmp_path / "bad.json"
+    bad.write_text(
+        '{"hypotheses": [{"method": "m", "first": "first", "second": "middle", '
+        '"window_s": 120, "sign": "+"}]}'
+    )
+    with pytest.raises(ValueError):
+        read_hypotheses(bad)
+
+
+def test_confirm_finds_a_true_effect_and_not_a_reversed_one():
+    """One-sided: the stated sign of a real effect is confirmed, the opposite not."""
+    from latent_trainer.evaluation.staircase_order import confirm
+
+    frames = _frame("first").assign(method="s", window_s=120.0)
+    hypotheses = [
+        {"method": "s", "first": "first", "second": "last", "window_s": 120.0}
+        | {"sign": sign}
+        for sign in (1, -1)
+    ]
+    table = confirm(frames, hypotheses, np.random.default_rng(0), n_boot=60)
+    assert table["confirmed"].tolist() == [True, False]
+    assert (table["p_holm"] >= table["p"]).all()

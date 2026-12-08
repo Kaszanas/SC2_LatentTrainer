@@ -21,7 +21,9 @@ largest reaching above 0).
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -31,6 +33,7 @@ from latent_trainer.evaluation.advice_outcome import (
     compare_sources,
     evaluate_source,
 )
+from latent_trainer.paths.compare.geometry import holm, one_sided_p
 
 VERSIONS = ("first", "last", "random", "largest", "full")
 # Paired comparisons, first minus second:
@@ -227,3 +230,102 @@ def verdict(compare: pd.DataFrame) -> dict:
         "not_worse_than_largest": not_worse,
         "passes": beats and not_worse,
     }
+
+
+def read_hypotheses(path: Path) -> list[dict]:
+    """
+    Read the frozen staircase hypotheses of the held-out test.
+
+    Parameters
+    ----------
+    path : Path
+        JSON ``{"hypotheses": [{"method", "first", "second", "window_s",
+        "sign"}, ...]}``: the paired difference ``first`` minus ``second``
+        (versions) of a staircase at a window, ``sign`` ``"+"`` or ``"-"``.
+
+    Returns
+    -------
+    list[dict]
+        The entries, ``sign`` as +1 or -1 and ``window_s`` as float.
+
+    Raises
+    ------
+    ValueError
+        If the list is empty or an entry is malformed.
+    """
+    entries = json.loads(path.read_text()).get("hypotheses", [])
+    if not entries:
+        raise ValueError(f"{path} lists no hypotheses")
+    out = []
+    for entry in entries:
+        versions = (*VERSIONS, "A")
+        if entry.get("first") not in versions or entry.get("second") not in versions:
+            raise ValueError(f"{entry}: first and second must be in {versions}")
+        if entry.get("sign") not in ("+", "-") or not entry.get("method"):
+            raise ValueError(f"{entry} needs a method and a sign '+' or '-'")
+        out.append(
+            {
+                "method": entry["method"],
+                "first": entry["first"],
+                "second": entry["second"],
+                "window_s": float(entry["window_s"]),
+                "sign": 1 if entry["sign"] == "+" else -1,
+            }
+        )
+    return out
+
+
+def confirm(
+    frames: pd.DataFrame,
+    hypotheses: list[dict],
+    rng: np.random.Generator,
+    n_boot: int = N_BOOT,
+) -> pd.DataFrame:
+    """
+    Test the frozen hypotheses: one-sided bootstrap p, Holm-adjusted.
+
+    Parameters
+    ----------
+    frames : pd.DataFrame
+        Per-state rows of every staircase and window (``method, window_s``
+        and the alignment columns).
+    hypotheses : list[dict]
+        From :func:`read_hypotheses`.
+    rng : np.random.Generator
+        Source of the bootstrap.
+    n_boot : int
+        Bootstrap resamples of games, by default 500.
+
+    Returns
+    -------
+    pd.DataFrame
+        One row per hypothesis: ``n, diff, low, high, p, p_holm, confirmed``
+        (Holm-adjusted p below 0.05).
+
+    Raises
+    ------
+    ValueError
+        If a hypothesis names a staircase or window that was not run.
+    """
+    rows = []
+    for h in hypotheses:
+        part = frames[
+            (frames["method"] == h["method"]) & (frames["window_s"] == h["window_s"])
+        ]
+        if part.empty:
+            raise ValueError(f"no rows for {h['method']} at {h['window_s']:g} s")
+        result = compare_sources(
+            part,
+            f"align_{h['first']}",
+            f"align_{h['second']}",
+            rng,
+            n_boot,
+            keep_boot=True,
+        )
+        boot = result.pop("boot")
+        sign = "+" if h["sign"] > 0 else "-"
+        rows.append(h | {"sign": sign} | result | {"p": one_sided_p(boot, h["sign"])})
+    table = pd.DataFrame(rows)
+    table["p_holm"] = holm(table["p"].tolist())
+    table["confirmed"] = table["p_holm"] < 0.05
+    return table

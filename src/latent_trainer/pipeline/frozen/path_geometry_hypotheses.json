@@ -1,0 +1,7 @@
+{
+  "note": "Fixed on validation (path_geometry_val/outcome_interaction.csv, 2026-12-07) before any held-out output. A more focused latent move (lower whitened participation ratio) goes with a stronger link between following the advice and winning. Validation: gradient_ascent -0.385 [-0.652, -0.141]; coordinate_ascent -0.402 [-0.672, -0.134]. Tested one-sided, Holm within this file.",
+  "hypotheses": [
+    {"method": "gradient_ascent", "metric": "latent_pr_white", "sign": "-"},
+    {"method": "coordinate_ascent", "metric": "latent_pr_white", "sign": "-"}
+  ]
+}
