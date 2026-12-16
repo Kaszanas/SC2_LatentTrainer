@@ -1,8 +1,50 @@
+"""
+MLFlow helper utilities.
+
+Provides thin wrappers around the MLFlow client so every module uses
+consistent tracking URIs, experiment naming, artifact logging, and
+parent-child run nesting.
+
+Three key patterns are implemented:
+
+1. **SQLite-backed tracking** -- all modules default to
+   ``sqlite:///mlflow.db`` via :data:`~latent_trainer.config.DEFAULT_MLFLOW_URI`.
+
+2. **Parent-child run nesting** -- HPO sweeps create a single parent run
+   and nest each trial underneath it.  Trials are tagged with
+   ``mlflow.parentRunId`` so they appear grouped in the MLFlow UI.
+
+3. **Artifact logging** -- checkpoint directories and model files are
+   logged as MLFlow artifacts for easy retrieval from the UI.
+
+Usage::
+
+    from latent_trainer.tracking.mlflow_utils import (
+        create_mlflow_logger,
+        start_parent_run,
+        create_child_mlflow_logger,
+        log_checkpoint_artifacts,
+    )
+
+    # Simple single run:
+    mlf_logger = create_mlflow_logger("my_experiment", "run_1")
+
+    # Nested HPO sweep:
+    with start_parent_run("my_experiment", "hparam_search") as parent:
+        for i in range(n_trials):
+            child_logger = create_child_mlflow_logger(
+                "my_experiment", f"trial_{i}", parent.info.run_id,
+            )
+"""
+
 from __future__ import annotations
 
 import ast
 import getpass
+import hashlib
 import logging
+import platform
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -25,12 +67,20 @@ logger = logging.getLogger(__name__)
 
 
 def setup_mlflow(mlflow_tracking_uri: str, experiment_name: str) -> str:
-    """Configure the global MLFlow tracking URI and create the experiment.
+    """
+    Set the global MLflow tracking URI and select (or create) the experiment.
+
+    Parameters
+    ----------
+    mlflow_tracking_uri : str
+        MLflow tracking URI.
+    experiment_name : str
+        Experiment name.
 
     Returns
     -------
     str
-        The experiment ID (useful for downstream queries).
+        The experiment id.
     """
     mlflow.set_tracking_uri(mlflow_tracking_uri)
     experiment = mlflow.set_experiment(experiment_name)
@@ -40,7 +90,7 @@ def setup_mlflow(mlflow_tracking_uri: str, experiment_name: str) -> str:
     return experiment.experiment_id
 
 
-# Parent-child run nesting
+# Parent-child run nesting:
 #
 # During HPO sweeps, a "parent" run is opened and all individual trial
 # runs are created as children.  This groups trials in the MLFlow UI
@@ -53,7 +103,8 @@ def start_parent_run(
     params: dict | None = None,
     tags: dict | None = None,
 ) -> mlflow.ActiveRun:
-    """Open a parent MLFlow run that child trial runs can nest under.
+    """
+    Open a parent MLFlow run that child trial runs can nest under.
 
     The caller **must** use this as a context manager::
 
@@ -96,7 +147,8 @@ def create_mlflow_logger(
     *,
     run_id: str | None = None,
 ) -> MLFlowLogger:
-    """Create a Lightning ``MLFlowLogger`` instance.
+    """
+    Create a Lightning ``MLFlowLogger`` instance.
 
     Parameters
     ----------
@@ -126,7 +178,8 @@ def create_child_mlflow_logger(
     tracking_uri: str = DEFAULT_MLFLOW_URI,
     params: dict | None = None,
 ) -> MLFlowLogger:
-    """Create a child MLFlow run tagged with its parent's run ID.
+    """
+    Create a child MLFlow run tagged with its parent's run ID.
 
     This opens a new run and tags it with ``parent_run_id`` so it
     appears grouped in the MLFlow UI.
@@ -175,7 +228,7 @@ def create_child_mlflow_logger(
     )
 
 
-# Artifact logging
+# Artifact logging:
 #
 # After training, checkpoint files and final model weights can be
 # uploaded to MLFlow as artifacts.  This makes them browsable and
@@ -184,7 +237,8 @@ def log_checkpoint_artifacts(
     checkpoint_dir: Path,
     tracking_uri: str = DEFAULT_MLFLOW_URI,
 ) -> None:
-    """Log a checkpoint directory as MLFlow artifacts on the active run.
+    """
+    Log a checkpoint directory as MLFlow artifacts on the active run.
 
     Must be called inside an active ``mlflow.start_run()`` context.
 
@@ -210,10 +264,17 @@ def log_best_trial(
     config: ExperimentConfig,
     additional_params: dict | None = None,
 ) -> None:
-    """Log the best Optuna trial as a dedicated MLFlow run.
+    """
+    Log the best Optuna trial as a ``best_trial_summary`` MLflow run.
 
-    This creates a summary run containing the best hyperparameters and
-    the objective value, making it easy to find in the MLFlow UI.
+    Parameters
+    ----------
+    study : optuna.Study
+        Completed study.
+    config : ExperimentConfig
+        Run configuration (tracking URI and experiment name).
+    additional_params : dict | None
+        Extra parameters to log, e.g. reconstructed architecture, by default None.
     """
     best = study.best_trial
     mlflow.set_tracking_uri(config.mlflow_tracking_uri)
@@ -238,38 +299,68 @@ def log_artifact(
     mlflow_logger: MLFlowLogger,
     model_path: Path,
 ):
+    """
+    Log the checkpoint directory and the final model file to the logger's run.
 
+    Parameters
+    ----------
+    checkpoint_dir : Path
+        Directory of Lightning checkpoints.
+    mlflow_logger : MLFlowLogger
+        Logger whose run receives the artifacts.
+    model_path : Path
+        Final model file.
+
+    Raises
+    ------
+    ValueError
+        If the logger has no active run id.
+    """
     if not mlflow_logger.run_id:
         raise ValueError("MLFlow logger must have an active run_id to log artifacts")
 
-    # Log checkpoints as MLFlow artifacts
-    mlflow.set_tracking_uri(mlflow_logger._tracking_uri)
-    with mlflow.start_run(run_id=mlflow_logger.run_id):
-        log_checkpoint_artifacts(
-            checkpoint_dir=checkpoint_dir,
-            tracking_uri=mlflow_logger._tracking_uri,
-        )
-        mlflow.log_artifact(local_path=model_path)
+    # By run id, not as the active run: inside a parent run (the flat final
+    # stage) MLflow refuses to activate a second run.
+    client = MlflowClient(tracking_uri=mlflow_logger._tracking_uri)
+    if checkpoint_dir.exists():
+        client.log_artifacts(mlflow_logger.run_id, str(checkpoint_dir))
+        logger.info(f"MLFlow: logged checkpoints from {checkpoint_dir}")
+    else:
+        logger.warning(f"MLFlow: checkpoint dir {checkpoint_dir} does not exist, skipping")
+    client.log_artifact(mlflow_logger.run_id, str(model_path))
 
     logger.info(f"Training complete.  Model saved to {str(model_path)}")
 
 
-# MLflow-based param loading for guided-VAE retraining
+# MLflow-based param loading for guided-VAE retraining:
+
 _GUIDED_VAE_PARAM_TYPES: dict[str, type] = {
-    "latent_dim": int,
-    "supervised_dim": int,
-    "batch_size": int,
-    "encoder_hidden_dims": list,
+    "latent_dim":            int,
+    "supervised_dim":        int,
+    "batch_size":            int,
+    "encoder_hidden_dims":   list,
     "classification_weight": float,
-    "learning_rate": float,
-    "learning_rate_cls": float,
-    "weight_decay": float,
-    "weight_decay_cls": float,
+    "learning_rate":         float,
+    "learning_rate_cls":     float,
+    "weight_decay":          float,
+    "weight_decay_cls":      float,
 }
 
 
 def _coerce_guided_vae_params(raw: dict[str, str]) -> dict[str, Any]:
-    """Coerce string-valued MLflow params to Python types."""
+    """
+    Convert string-valued MLflow params to their Python types.
+
+    Parameters
+    ----------
+    raw : dict[str, str]
+        Params as stored by MLflow; keys must be in ``_GUIDED_VAE_PARAM_TYPES``.
+
+    Returns
+    -------
+    dict[str, Any]
+        Typed params (lists parsed with ``ast.literal_eval``).
+    """
     result: dict[str, Any] = {}
     for key, raw_val in raw.items():
         t = _GUIDED_VAE_PARAM_TYPES[key]
@@ -282,7 +373,8 @@ def load_guided_vae_params_from_mlflow(
     run_name: str | None = None,
     tracking_uri: str = DEFAULT_MLFLOW_URI,
 ) -> dict[str, Any]:
-    """Load GuidedVAE training params from MLflow.
+    """
+    Load GuidedVAE training params from MLflow.
 
     Parameters
     ----------
@@ -340,6 +432,19 @@ def load_guided_vae_params_from_mlflow(
     raw = runs[0].data.params
     filtered = {k: v for k, v in raw.items() if k in _GUIDED_VAE_PARAM_TYPES}
 
+    # batch_size is the only fixed-choice hyperparameter in the guided-VAE
+    # search space (configs/search_space.py always suggests 64), and the
+    # standalone train_guided.py CLI also defaults to 64. Some historical
+    # "retrain from best params" runs didn't re-log it, even though every
+    # guided-VAE model in this project was in fact trained at batch_size=64.
+    if "batch_size" not in filtered:
+        logger.warning(
+            "Run '%s' has no logged 'batch_size'; defaulting to 64 "
+            "(the only value the search space ever produces).",
+            runs[0].info.run_name,
+        )
+        filtered["batch_size"] = "64"
+
     missing = set(_GUIDED_VAE_PARAM_TYPES) - set(filtered)
     if missing:
         raise ValueError(
@@ -348,3 +453,94 @@ def load_guided_vae_params_from_mlflow(
         )
 
     return _coerce_guided_vae_params(filtered)
+
+
+# Provenance:
+def file_sha256(path: Path, chunk_size: int = 1 << 24) -> str:
+    """
+    Hash a file with SHA-256 in chunks.
+
+    Parameters
+    ----------
+    path : Path
+        File to hash.
+    chunk_size : int
+        Bytes read at a time, by default 16 MiB.
+
+    Returns
+    -------
+    str
+        Hex digest.
+    """
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        while chunk := handle.read(chunk_size):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _git(*args: str) -> str:
+    """
+    Run a git command in the repository and return its output.
+
+    Parameters
+    ----------
+    *args : str
+        Git arguments.
+
+    Returns
+    -------
+    str
+        Stripped standard output, or ``"unknown"`` if git is unavailable.
+    """
+    try:
+        result = subprocess.run(
+            ["git", *args],
+            capture_output=True,
+            text=True,
+            check=True,
+            cwd=Path(__file__).resolve().parent,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return "unknown"
+    return result.stdout.strip()
+
+
+def run_provenance(
+    seed: int, splits_sha256: str, cache_sha256: str, cache_path: Path
+) -> dict[str, str]:
+    """
+    Collect what a run needs to be reproduced, as MLflow parameters.
+
+    Parameters
+    ----------
+    seed : int
+        Seed of the run.
+    splits_sha256 : str
+        Hash of the ``splits.json`` the cache was built from.
+    cache_sha256 : str
+        Hash of the cache file.
+    cache_path : Path
+        Cache file used.
+
+    Returns
+    -------
+    dict[str, str]
+        ``prov_*`` entries: git commit and whether the working tree was dirty,
+        split and cache hashes, cache file, seed, and library versions.
+    """
+    import lightning
+    import torch
+
+    dirty = _git("status", "--porcelain", "--untracked-files=no")
+    return {
+        "prov_git_commit": _git("rev-parse", "HEAD"),
+        "prov_git_dirty": str(dirty not in ("", "unknown")),
+        "prov_splits_sha256": splits_sha256,
+        "prov_cache_sha256": cache_sha256,
+        "prov_cache_file": Path(cache_path).name,
+        "prov_seed": str(seed),
+        "prov_python": platform.python_version(),
+        "prov_torch": torch.__version__,
+        "prov_lightning": lightning.__version__,
+    }

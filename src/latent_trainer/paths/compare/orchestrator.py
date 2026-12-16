@@ -37,12 +37,34 @@ def run_comparison(
     seed: int,
     flow_checkpoint: Path | None,
 ) -> ComparisonReport:
-    """Compare all methods across N samples.
+    """
+    Run every method on the same samples and collect per-run metrics.
+
+    Both players are encoded once and the encodings reused for all samples.
 
     Parameters
     ----------
-    n_samples:
-        Number of samples to analyse. 0 means use all samples in the dataset.
+    model_path : Path
+        Guided VAE checkpoint.
+    dataset_path : Path
+        Dense cache (its test split is used).
+    method_specs : Sequence[MethodSpec]
+        Methods to run.
+    n_samples : int
+        Samples to analyse; 0 uses all.
+    n_steps : int
+        Waypoints per path.
+    top_k : int
+        Features per feedback table.
+    seed : int
+        Seed for sample selection.
+    flow_checkpoint : Path | None
+        Flow checkpoint for ``neural_flow`` methods.
+
+    Returns
+    -------
+    ComparisonReport
+        All per-run results and the run configuration.
     """
     # Load model and data once:
     print("Loading model and data...")
@@ -91,7 +113,7 @@ def run_comparison(
 
     n_evaluated = len(sample_indices)
     print(
-        f"  Evaluating {n_evaluated} samples × {len(method_specs)} methods "
+        f"  Evaluating {n_evaluated} samples x {len(method_specs)} methods "
         f"= {n_evaluated * len(method_specs)} runs"
     )
 
@@ -101,7 +123,7 @@ def run_comparison(
     if needs_flow:
         if flow_checkpoint is None:
             print(
-                "  WARNING: neural_flow spec present but no --flow_checkpoint provided — skipping."
+                "  WARNING: neural_flow spec present but no --flow_checkpoint provided - skipping."
             )
             method_specs = [s for s in method_specs if not s.requires_flow_checkpoint]
         else:
@@ -127,7 +149,9 @@ def run_comparison(
             latents_p1=latents_p1,
             chosen=chosen,
         )
-        for spec in method_specs:
+        earlier: dict[str, np.ndarray] = {}
+        # Staircases follow their base strategy's path, so they run last:
+        for spec in sorted(method_specs, key=lambda s: s.strategy == "staircase"):
             result = run_method(
                 spec=spec,
                 ctx=ctx,
@@ -138,13 +162,16 @@ def run_comparison(
                 loss_latents=loss_latents,
                 all_latents=all_latents,
                 win_kde=win_kde,
+                earlier=earlier,
             )
             results.append(result)
+            if result.error is None:
+                earlier[spec.name] = result.path_z
             status = "OK" if result.error is None else "FAIL"
             print(
                 f"  [{run_idx + 1}/{n_evaluated}] sample={chosen} "
                 f"method={spec.name:<22} {status}  "
-                f"P(win): {result.p_win_start:.3f} → {result.p_win_end:.3f}"
+                f"P(win): {result.p_win_start:.3f} -> {result.p_win_end:.3f}"
                 + (
                     f"  crossover@{result.crossover_alpha:.2f}"
                     if result.success
@@ -166,6 +193,21 @@ def run_comparison(
 
 
 def save_report(report: ComparisonReport, output_dir: Path) -> Path:
+    """
+    Pickle a comparison report to ``output_dir/report.pkl``.
+
+    Parameters
+    ----------
+    report : ComparisonReport
+        Report to save.
+    output_dir : Path
+        Destination directory.
+
+    Returns
+    -------
+    Path
+        Path of the written file.
+    """
     path = output_dir / "report.pkl"
     with open(path, "wb") as f:
         pickle.dump(report, f)
@@ -174,5 +216,20 @@ def save_report(report: ComparisonReport, output_dir: Path) -> Path:
 
 
 def load_report(path: Path) -> ComparisonReport:
+    """
+    Load a report pickled by :func:`save_report`.
+
+    Only load files you created: unpickling runs arbitrary code.
+
+    Parameters
+    ----------
+    path : Path
+        ``report.pkl`` file.
+
+    Returns
+    -------
+    ComparisonReport
+        The loaded report.
+    """
     with open(path, "rb") as f:
         return pickle.load(f)

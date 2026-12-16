@@ -1,3 +1,5 @@
+"""Click sub-commands of the path-charting CLI, one per strategy."""
+
 from functools import partial
 from pathlib import Path
 
@@ -5,6 +7,7 @@ import click
 import numpy as np
 import torch
 
+from latent_trainer.paths.compare.geometry_cli import cmd_path_geometry
 from latent_trainer.paths.data import (
     compute_win_latents,
     get_supervised_dim,
@@ -55,7 +58,32 @@ def cmd_linear(
     method: str,
     k_neighbours: int,
 ):
-    """Linear interpolation toward a winning target."""
+    """
+    Chart a linear path toward a winning target.
+
+    Parameters
+    ----------
+    model_path : Path
+        Guided VAE checkpoint.
+    dataset_filename : str
+        Dense cache file name inside ``DATA_DIR``.
+    sample_idx : int | None
+        Game to analyse; None picks one at random.
+    n_steps : int
+        Waypoints along the path.
+    top_k : int
+        Features shown in the feedback.
+    method : str
+        Target: ``centroid`` of the winners or ``nearest`` (mean of the
+        ``k_neighbours`` nearest winners).
+    k_neighbours : int
+        Neighbours for the ``nearest`` target.
+
+    Raises
+    ------
+    click.ClickException
+        If ``method`` is unknown.
+    """
     path_context = prepare_path_context(
         model_path=model_path,
         dataset_path=DATA_DIR / dataset_filename,
@@ -166,7 +194,34 @@ def cmd_gradient_ascent(
     kde_bandwidth: float,
     convergence_threshold: float,
 ):
-    """Gradient ascent on P(win) regularised by a KDE density prior."""
+    """
+    Chart a path by gradient ascent on P(win) with a KDE density prior.
+
+    Parameters
+    ----------
+    model_path : Path
+        Guided VAE checkpoint.
+    dataset_filename : str
+        Dense cache file name inside ``DATA_DIR``.
+    sample_idx : int | None
+        Game to analyse; None picks one at random.
+    n_steps : int
+        Waypoints along the path.
+    top_k : int
+        Features shown in the feedback.
+    ga_steps : int
+        Maximum ascent steps.
+    ga_lr : float
+        Step size.
+    ga_momentum : float
+        Momentum.
+    density_weight : float
+        Weight of the KDE density gradient.
+    kde_bandwidth : float
+        Gaussian KDE bandwidth.
+    convergence_threshold : float
+        P(win) at which to stop early.
+    """
     path_context = prepare_path_context(
         model_path=model_path,
         dataset_path=DATA_DIR / dataset_filename,
@@ -244,7 +299,29 @@ def cmd_optimal_transport(
     top_k: int,
     ot_reg: float,
 ):
-    """Wasserstein-barycentric path into the winning distribution."""
+    """
+    Chart an iterative OT barycentric path into the winning distribution.
+
+    Parameters
+    ----------
+    model_path : Path
+        Guided VAE checkpoint.
+    dataset_filename : str
+        Dense cache file name inside ``DATA_DIR``.
+    sample_idx : int | None
+        Game to analyse; None picks one at random.
+    n_steps : int
+        Waypoints along the path.
+    top_k : int
+        Features shown in the feedback.
+    ot_reg : float
+        Entropic regularisation; 0 uses exact EMD.
+
+    Raises
+    ------
+    click.ClickException
+        If the path contains non-finite values.
+    """
     path_context = prepare_path_context(
         model_path=model_path,
         dataset_path=DATA_DIR / dataset_filename,
@@ -300,7 +377,7 @@ def cmd_optimal_transport(
     show_default=True,
     help=(
         "Classifier-guidance strength added to each Euler step. "
-        "0 = pure flow (default). Try 0.05–0.5 to steer toward high-P(win) latents."
+        "0 = pure flow (default). Try 0.05-0.5 to steer toward high-P(win) latents."
     ),
 )
 @click.option(
@@ -319,8 +396,29 @@ def cmd_neural_flow(
     guidance_scale: float,
     diagnose: bool,
 ):
-    """Counterfactual path via OT-Flow Matching (learned velocity field)."""
+    """
+    Chart a counterfactual path with a trained OT flow-matching model.
 
+    Parameters
+    ----------
+    model_path : Path
+        Guided VAE checkpoint.
+    dataset_filename : str
+        Dense cache file name inside ``DATA_DIR``.
+    sample_idx : int | None
+        Game to analyse; None picks one at random.
+    n_steps : int
+        Waypoints along the path.
+    top_k : int
+        Features shown in the feedback.
+    flow_checkpoint : Path
+        Trained flow checkpoint.
+    guidance_scale : float
+        Classifier-guidance strength added to each Euler step; 0 is the pure flow.
+    diagnose : bool
+        Print the reachable P(win) ceiling, the path P(win) trace and the
+        endpoint's distance to the winners.
+    """
     path_context = prepare_path_context(
         model_path=model_path,
         dataset_path=DATA_DIR / dataset_filename,
@@ -389,7 +487,16 @@ def cmd_neural_flow(
 
 
 def _print_diagnostics(path_context, score_fn) -> None:
-    """Report the P(win) ceiling and opponent context for the chosen sample."""
+    """
+    Print the P(win) ceiling over the winners and the opponent context.
+
+    Parameters
+    ----------
+    path_context : PathContext
+        Context of the analysed game.
+    score_fn : Callable[[torch.Tensor], torch.Tensor]
+        Opponent-aware P(win) of latents.
+    """
     import numpy as np
 
     win_latents = compute_win_latents(
@@ -402,9 +509,9 @@ def _print_diagnostics(path_context, score_fn) -> None:
         win_scores = score_fn(win_latents).cpu().numpy()
 
     pct_above_50 = (win_scores > 0.5).mean() * 100
-    print("\n" + "═" * 60)
+    print("\n" + "=" * 60)
     print("  DIAGNOSTICS")
-    print("═" * 60)
+    print("=" * 60)
     print(f"  Winning latents vs. this opponent (N={len(win_scores)}):")
     print(f"    max  P(win) = {win_scores.max():.3f}")
     print(f"    mean P(win) = {win_scores.mean():.3f}")
@@ -412,14 +519,25 @@ def _print_diagnostics(path_context, score_fn) -> None:
     print(f"    min  P(win) = {win_scores.min():.3f}")
     print(f"    % > 0.50   = {pct_above_50:.1f}%")
     if win_scores.max() < 0.5:
-        print("  ⚠  No winning latent in the dataset scores > 50% against this")
-        print("     opponent — the ceiling is below the decision boundary.")
+        print("  WARNING: No winning latent in the dataset scores > 50% against this")
+        print("     opponent - the ceiling is below the decision boundary.")
         print("     The flow cannot cross 50% regardless of where it goes.")
-    print("═" * 60 + "\n")
+    print("=" * 60 + "\n")
 
 
 def _print_path_trace(path_z_np, score_fn, path_context) -> None:
-    """Print P(win) at 10 evenly-spaced waypoints and nearest-win distance at endpoint."""
+    """
+    Print P(win) at 10 evenly spaced waypoints and the endpoint's nearest-win distance.
+
+    Parameters
+    ----------
+    path_z_np : np.ndarray
+        Path, ``[n_steps, D]``.
+    score_fn : Callable[[torch.Tensor], torch.Tensor]
+        Opponent-aware P(win) of latents.
+    path_context : PathContext
+        Context of the analysed game.
+    """
     import numpy as np
 
     path_z = torch.tensor(path_z_np, dtype=torch.float32)
@@ -430,7 +548,7 @@ def _print_path_trace(path_z_np, score_fn, path_context) -> None:
     indices = np.linspace(0, n - 1, min(10, n), dtype=int)
     print("  P(win) trace along path:")
     for i in indices:
-        bar = "█" * int(win_probs[i] * 20)
+        bar = "#" * int(win_probs[i] * 20)
         print(f"    step {i:>4d}/{n - 1}  P(win)={win_probs[i]:.3f}  {bar}")
 
     win_latents = compute_win_latents(
@@ -455,11 +573,32 @@ def _print_path_trace(path_z_np, score_fn, path_context) -> None:
 from latent_trainer.paths.compare.cli import (  # noqa: E402
     cmd_compare,
     cmd_compare_datasets,
+    cmd_compare_event,
+    cmd_compare_moments,
     cmd_replot,
+    cmd_strategies_5seed,
     cmd_tune,
+    cmd_tune_event,
 )
 
 cli.add_command(cmd_compare)
+cli.add_command(cmd_compare_event)
+cli.add_command(cmd_compare_moments)
+cli.add_command(cmd_strategies_5seed)
+cli.add_command(cmd_tune_event)
 cli.add_command(cmd_tune)
 cli.add_command(cmd_compare_datasets)
 cli.add_command(cmd_replot)
+cli.add_command(cmd_path_geometry)
+
+from latent_trainer.paths.atlas_cli import (  # noqa: E402
+    cmd_atlas,
+    cmd_export_latents,
+    cmd_moment_neighbours,
+    cmd_train_flow_event,
+)
+
+cli.add_command(cmd_export_latents)
+cli.add_command(cmd_atlas)
+cli.add_command(cmd_train_flow_event)
+cli.add_command(cmd_moment_neighbours)

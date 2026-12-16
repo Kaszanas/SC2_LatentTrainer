@@ -1,16 +1,49 @@
+"""Lightning module training the guided VAE with adversarial disentanglement."""
+
 from __future__ import annotations
 
-import lightning as pl
 import torch
 import torch.nn.functional as F
-import torch.optim as optim
 
 from latent_trainer.models.guided_vae import Classifier, suGuidedVAE
+from latent_trainer.models.lightning.guided_base import GuidedAdversarialModule
 from latent_trainer.models.losses import loss_supervised
 
 
-class LitGuidedVAE(pl.LightningModule):
-    """Lightning module for supervised Guided VAE training with adversarial disentanglement."""
+class LitGuidedVAE(GuidedAdversarialModule):
+    """
+    Lightning module for supervised guided VAE training.
+
+    Uses the three-step adversarial loop of :class:`GuidedAdversarialModule`:
+    (1) the VAE on reconstruction + KL + weighted outcome BCE, (2) the adversary
+    on the detached free dims, (3) the VAE to push the adversary towards 0.5.
+    Both heads output probabilities.
+
+    Parameters
+    ----------
+    input_dim : int
+        Input features per player.
+    encoder_hidden_dims : list[int]
+        Encoder hidden widths; the decoder mirrors them.
+    supervised_dim : int
+        Latent dims per player used by the outcome classifier.
+    latent_dim : int
+        Size of the latent distribution per player.
+    learning_rate : float
+        Learning rate of the VAE and adversarial optimizers, by default 1e-4.
+    weight_decay : float
+        Weight decay of the VAE and adversarial optimizers, by default 1e-5.
+    learning_rate_cls : float
+        Learning rate of the adversary's optimizer, by default 1e-4.
+    weight_decay_cls : float
+        Weight decay of the adversary's optimizer, by default 1e-4.
+    classification_weight : float
+        Weight of the outcome and adversarial BCE terms, by default 50.0.
+    mean : torch.Tensor | None
+        Training feature mean, stored as a buffer for inference, by default None.
+    std : torch.Tensor | None
+        Training feature std, stored as a buffer for inference, by default None.
+    """
 
     def __init__(
         self,
@@ -26,36 +59,6 @@ class LitGuidedVAE(pl.LightningModule):
         mean: torch.Tensor | None = None,
         std: torch.Tensor | None = None,
     ) -> None:
-        """Initialise the LitGuidedVAE module.
-
-        Parameters
-        ----------
-        input_dim:
-            Input feature dimension (depends on the transform used).
-        encoder_hidden_dims:
-            Hidden layer widths for the encoder.  The decoder mirrors these in
-            reverse order.  Defaults to ``[64, 128, 256, 512]``.
-        supervised_dim:
-            Number of latent dims (per player) reserved for supervised
-            classification.  The remaining ``latent_dim - supervised_dim`` dims are
-            adversarially disentangled.
-        latent_dim:
-            Size of the VAE latent distribution.
-        learning_rate:
-            Learning rate for the VAE and adversarial optimizers.
-        weight_decay:
-            Weight decay for the VAE optimizer.
-        learning_rate_cls:
-            Learning rate for the classifier optimizer.
-        weight_decay_cls:
-            Weight decay for the classifier optimizer.
-        classification_weight:
-            Weight for the classification loss.
-        mean:
-            Optional pre-computed training data mean for input normalisation.
-        std:
-            Optional pre-computed training data std for input normalisation.
-        """
         super().__init__()
         self.save_hyperparameters()
 
@@ -96,192 +99,108 @@ class LitGuidedVAE(pl.LightningModule):
             supervised_dim=supervised_dim,
         )
 
-    # Helpers
-    @staticmethod
-    def _prepare_label(label: torch.Tensor) -> torch.Tensor:
-        """Coerce label dtype/shape and assert all values are valid (0 or 1).
-
-        Returns ``[batch, 1]`` float32 tensor.  Raises ``ValueError`` if any
-        label is outside {0, 1} — invalid samples must be filtered upstream.
+    # Hooks of GuidedAdversarialModule:
+    def _unpack(self, batch) -> tuple[torch.Tensor, torch.Tensor]:
         """
-        if label.dtype != torch.float32:
-            label = label.float()
-        if label.dim() == 1:
-            label = label.unsqueeze(1)
+        Split ``(features [B, 2, F], labels [B])`` and prepare the labels.
 
-        if (label < 0).any() or (label > 1).any():
-            raise ValueError(
-                "Batch contains labels outside [0, 1]. "
-                "Filter invalid samples in the dataset/dataloader, not here."
-            )
-        return label
+        Parameters
+        ----------
+        batch : tuple[torch.Tensor, torch.Tensor]
+            Features and labels.
 
-    def _slice_free_dims(self, z: torch.Tensor) -> torch.Tensor:
-        """Slice the free (non-supervised) latent dimensions from ``z``.
-
-        The latent space is partitioned as:
-          ``z[:supervised_dim]``  — supervised dims, used by the internal VAE classifier
-          ``z[supervised_dim:]``  — free dims, passed to the adversarial classifier
-
-        Handles both 2-D ``[batch, latent]`` and 3-D ``[batch, players, latent]`` inputs.
+        Returns
+        -------
+        tuple[torch.Tensor, torch.Tensor]
+            Features and ``[B, 1]`` float labels.
         """
-        # 3-D: per-player latents [batch, players, latent] → slice last dim
-        # 2-D: flat latents [batch, latent] → slice last dim
-        return (
-            z[:, :, self.supervised_dim :]
-            if z.dim() == 3
-            else z[:, self.supervised_dim :]
-        )
+        return batch[0], self._prepare_label(label=batch[1])
 
-    # Forward / training / validation
+    def _vae_forward(
+        self, inputs: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, dict]:
+        """
+        Reconstruct the features and predict the outcome.
+
+        Parameters
+        ----------
+        inputs : torch.Tensor
+            Features ``[B, 2, F]``.
+
+        Returns
+        -------
+        tuple[torch.Tensor, torch.Tensor, dict]
+            MSE + KL loss, win probability ``[B, 1]``, no extra logs.
+        """
+        recon_batch, mu, logvar, probability = self.model(inputs)
+        vae_loss = loss_supervised(recon_batch, inputs, mu, logvar)[0]
+        return vae_loss, probability, {}
+
+    def _outcome_loss(
+        self, outcome: torch.Tensor, target: torch.Tensor
+    ) -> torch.Tensor:
+        """
+        Return the BCE of a probability against a target.
+
+        Parameters
+        ----------
+        outcome : torch.Tensor
+            Win probability ``[B, 1]``.
+        target : torch.Tensor
+            Target ``[B, 1]``.
+
+        Returns
+        -------
+        torch.Tensor
+            Mean binary cross-entropy.
+        """
+        return F.binary_cross_entropy(outcome, target, reduction="mean")
+
+    def _predicts_player_1(self, outcome: torch.Tensor) -> torch.Tensor:
+        """
+        Threshold a probability at 0.5.
+
+        Parameters
+        ----------
+        outcome : torch.Tensor
+            Win probability ``[B, 1]``.
+
+        Returns
+        -------
+        torch.Tensor
+            0/1 predictions as float.
+        """
+        return (outcome > 0.5).float()
+
+    def _sample_z(self, inputs: torch.Tensor) -> torch.Tensor:
+        """
+        Encode and sample per-player latents.
+
+        Parameters
+        ----------
+        inputs : torch.Tensor
+            Features ``[B, 2, F]``.
+
+        Returns
+        -------
+        torch.Tensor
+            Latents ``[B, 2, latent_dim]``.
+        """
+        mu, logvar = self.model.encode(inputs)
+        return self.model.reparameterize(mu, logvar)
+
     def forward(self, x: torch.Tensor):  # noqa: D401
+        """
+        Run the underlying :class:`suGuidedVAE`.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Features ``[B, 2, F]``.
+
+        Returns
+        -------
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+            ``(reconstruction, mu, logvar, win_probability)``.
+        """
         return self.model(x)
-
-    def training_step(self, batch, batch_idx: int):
-        data, label = batch[0], batch[1]
-        valid_data = data
-        valid_label = self._prepare_label(label=label)
-
-        optimizer_vae, optimizer_classification, optimizer_adversarial = (
-            self.optimizers()
-        )
-        # Step 1: VAE
-        optimizer_vae.zero_grad()
-        recon_batch, mu, logvar, re = self.model(valid_data)
-        vae_loss = loss_supervised(recon_batch, valid_data, mu, logvar)[0]
-        cls_loss = F.binary_cross_entropy(re, valid_label, reduction="mean")
-        vae_total = vae_loss + cls_loss * self.classification_weight
-
-        acc = (
-            (re > 0.5).float().eq(valid_label).sum().item() / valid_label.numel() * 100
-        )
-
-        self.log("train_vae_loss", vae_loss, prog_bar=True, on_step=True, on_epoch=True)
-        self.log("train_cls_loss", cls_loss, prog_bar=True, on_step=True, on_epoch=True)
-        self.log("train_vae_acc", acc, prog_bar=True, on_step=True, on_epoch=True)
-
-        self.manual_backward(vae_total)
-        optimizer_vae.step()
-
-        # Step 2: Adversarial classifier
-        optimizer_classification.zero_grad()
-        mu, logvar = self.model.encode(valid_data)
-        z = self.model.reparameterize(mu, logvar).detach()
-        cls1 = self.adversarial_classifier(self._slice_free_dims(z))
-        adversarial_classification_loss = (
-            F.binary_cross_entropy(cls1, valid_label, reduction="mean")
-            * self.classification_weight
-        )
-
-        adversarial_classification_accuracy = (
-            (cls1 > 0.5).float().eq(valid_label).sum().item()
-            / valid_label.numel()
-            * 100
-        )
-
-        self.log(
-            "train_adv_cls_loss",
-            adversarial_classification_loss,
-            prog_bar=True,
-            on_step=True,
-            on_epoch=True,
-        )
-        self.log(
-            "train_adv_cls_acc",
-            adversarial_classification_accuracy,
-            prog_bar=True,
-            on_step=True,
-            on_epoch=True,
-        )
-
-        self.manual_backward(adversarial_classification_loss)
-        optimizer_classification.step()
-
-        # Step 3: Adversarial (VAE fools the classifier)
-        optimizer_adversarial.zero_grad()
-        mu, logvar = self.model.encode(valid_data)
-        z = self.model.reparameterize(mu, logvar)
-        cls2 = self.adversarial_classifier(self._slice_free_dims(z))
-        label_half = torch.empty_like(valid_label).fill_(0.5)
-        adv_loss = (
-            F.binary_cross_entropy(cls2, label_half, reduction="mean")
-            * self.classification_weight
-        )
-
-        self.log(
-            "train_adv_loss",
-            adv_loss,
-            prog_bar=True,
-            on_step=True,
-            on_epoch=True,
-        )
-        self.manual_backward(adv_loss)
-        optimizer_adversarial.step()
-
-        return vae_total + adversarial_classification_loss + adv_loss
-
-    def on_train_epoch_end(self) -> None:
-        sch1, sch2, sch3 = self.lr_schedulers()
-        sch1.step()
-        sch2.step()
-        sch3.step()
-
-    def validation_step(self, batch, batch_idx):
-        data, label = batch[0], batch[1]
-        valid_data = data
-        valid_label = self._prepare_label(label)
-
-        recon_batch, mu, logvar, re = self.model(valid_data)
-        vae_loss = loss_supervised(recon_batch, valid_data, mu, logvar)[0]
-        cls_loss = F.binary_cross_entropy(re, valid_label, reduction="mean")
-        total_loss = vae_loss + cls_loss * self.classification_weight
-
-        acc = (
-            (re > 0.5).float().eq(valid_label).sum().item() / valid_label.numel() * 100
-        )
-
-        self.log("val_loss", total_loss, prog_bar=True, sync_dist=True)
-        self.log("val_vae_loss", vae_loss, prog_bar=True, sync_dist=True)
-        self.log("val_cls_loss", cls_loss, prog_bar=True, sync_dist=True)
-        self.log("val_acc", acc, prog_bar=True, sync_dist=True)
-
-        return total_loss
-
-    def test_step(self, batch, batch_idx):
-        return self.validation_step(batch, batch_idx)
-
-    def configure_optimizers(self):
-        if not self.trainer.max_epochs:
-            raise ValueError(
-                "Trainer max_epochs must be set for LR scheduler configuration."
-            )
-
-        opt_vae = optim.AdamW(
-            self.model.parameters(),
-            lr=self.learning_rate,
-            weight_decay=self.weight_decay,
-        )
-        opt_cls = optim.AdamW(
-            self.adversarial_classifier.parameters(),
-            lr=self.learning_rate_cls,
-            weight_decay=self.weight_decay_cls,
-        )
-        # Adversarial optimizer updates VAE params to fool the classifier
-        opt_adv = optim.AdamW(
-            self.model.parameters(),
-            lr=self.learning_rate,
-            weight_decay=self.weight_decay,
-        )
-
-        epochs = self.trainer.max_epochs
-        sched_vae = optim.lr_scheduler.CosineAnnealingLR(
-            optimizer=opt_vae, T_max=epochs
-        )
-        sched_cls = optim.lr_scheduler.CosineAnnealingLR(
-            optimizer=opt_cls, T_max=epochs
-        )
-        sched_adv = optim.lr_scheduler.CosineAnnealingLR(
-            optimizer=opt_adv, T_max=epochs
-        )
-
-        return [opt_vae, opt_cls, opt_adv], [sched_vae, sched_cls, sched_adv]

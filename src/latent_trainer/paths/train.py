@@ -1,3 +1,14 @@
+"""
+Train the OT flow-matching model on a frozen guided VAE's latents.
+
+Encodes the train and val splits, splits each game into loser and winner
+latents (supervised dims only) and trains
+:class:`~latent_trainer.paths.flow.LitOTFlowMatching`; pairs are re-matched
+by OT inside each batch. Logs to MLflow.
+
+Usage: ``uv run --extra cuda python -m latent_trainer.paths.train --model_path output/checkpoints/my_exp/best.ckpt --experiment_name latent_flow --epochs 100``
+"""
+
 from __future__ import annotations
 
 import logging
@@ -91,6 +102,18 @@ logger = logging.getLogger(__name__)
     help="Adam learning rate.",
 )
 @click.option(
+    "--max_input_dim",
+    type=int,
+    default=None,
+    help=(
+        "Truncate the loaded feature tensor to its first N columns before "
+        "encoding -- for GuidedVAE checkpoints trained on a truncated "
+        "bin-count cutoff (e.g. the k18 granular checkpoint, 703 of 781 "
+        "dims). Per-feature normalization is slice-invariant under "
+        "truncation, so this reproduces the checkpoint's own training input."
+    ),
+)
+@click.option(
     "--mlflow_uri",
     default=DEFAULT_MLFLOW_URI,
     show_default=True,
@@ -112,10 +135,39 @@ def main(
     epochs: int,
     batch_size: int,
     learning_rate: float,
+    max_input_dim: int | None,
     mlflow_uri: str,
     output_dir: Path,
 ) -> None:
-    """Train an OT-Flow Matching model to map losing → winning latents."""
+    """
+    Train an OT flow-matching model mapping losing to winning latents.
+
+    Parameters
+    ----------
+    dataset_filename : str
+        Dense cache file name inside ``DATA_DIR``.
+    model_path : Path
+        Trained guided VAE checkpoint.
+    experiment_name : str
+        MLflow experiment name.
+    run_name : str
+        MLflow run name.
+    hidden_dim : int
+        Hidden width of the velocity network.
+    epochs : int
+        Maximum epochs.
+    batch_size : int
+        Mini-batch size.
+    learning_rate : float
+        Adam learning rate.
+    max_input_dim : int | None
+        Keep only the first N feature columns, for checkpoints trained on a
+        truncated cache.
+    mlflow_uri : str
+        MLflow tracking URI.
+    output_dir : Path
+        Base directory for checkpoints and TensorBoard logs.
+    """
     logging.basicConfig(level=logging.INFO, format=LOGGING_FORMAT)
     L.seed_everything(SEED)
 
@@ -127,6 +179,10 @@ def main(
 
     logger.info("Loading and normalizing dataset...")
     data = load_and_normalize(cached_dataset_filepath=DATA_DIR / dataset_filename)
+    if max_input_dim is not None:
+        data.train_X = data.train_X[..., :max_input_dim]
+        data.val_X = data.val_X[..., :max_input_dim]
+        logger.info("Truncated features to first %d columns (max_input_dim).", max_input_dim)
 
     def _make_pairs(
         X: torch.Tensor, y: torch.Tensor

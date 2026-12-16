@@ -1,3 +1,18 @@
+"""
+Three-signal feedback analysis for latent-space paths.
+
+Given a path through latent space (from any strategy) and a decoder +
+score function, computes three complementary feedback signals:
+
+1. **Raw delta** (start → end) — overall direction of change.
+2. **Minimum-viable delta** — change only up to the P(win)=0.5 crossover.
+3. **P(win)-gain-weighted delta** — features weighted by how much
+   P(win) improved at each step.
+
+The module is model-agnostic: it accepts callables for decoding and
+scoring so it works with any model architecture.
+"""
+
 from __future__ import annotations
 
 from typing import Callable
@@ -17,36 +32,43 @@ def compute_feedback(
     top_k: int = 10,
     method_name: str = "",
     device: torch.device | None = None,
+    rank_scale: np.ndarray | None = None,
 ) -> dict:
-    """Compute three-signal feedback along a latent-space path.
+    """
+    Compute three-signal feedback along a latent-space path.
 
     Parameters
     ----------
-    path_z:
-        Path waypoints, shape ``(n_waypoints, latent_dim)``.
-    decode_fn:
-        ``z (N, D) → x_hat (N, F)`` — decodes latent codes to normalised
-        feature space.  Called inside ``torch.no_grad()``.
-    score_fn:
-        ``z (N, D) → P(win) (N,)`` or ``(N, 1)`` — win probability.
-        Called inside ``torch.no_grad()``.
-    norm_mean:
-        Per-feature mean used during normalisation, shape ``(1, F)`` or ``(F,)``.
-    norm_std:
-        Per-feature std used during normalisation, shape ``(1, F)`` or ``(F,)``.
-    feature_names:
-        Human-readable feature names, length ``F``.
-    top_k:
-        Number of top features to include in the ranked tables.
-    method_name:
-        Label for this path method (e.g. ``"OT"``, ``"GA"``).
+    path_z : np.ndarray
+        Path waypoints, ``[n_waypoints, latent_dim]``.
+    decode_fn : Callable[[torch.Tensor], torch.Tensor]
+        ``z [N, D] -> x_hat [N, F]`` in normalised feature space; called under
+        ``torch.no_grad()``.
+    score_fn : Callable[[torch.Tensor], torch.Tensor]
+        ``z [N, D] -> P(win)`` of shape ``[N]`` or ``[N, 1]``.
+    norm_mean : np.ndarray | torch.Tensor
+        Training feature mean, ``[1, F]`` or ``[F]``.
+    norm_std : np.ndarray | torch.Tensor
+        Training feature std, ``[1, F]`` or ``[F]``.
+    feature_names : list[str]
+        Feature names, length ``F``.
+    top_k : int
+        Features in each ranked table, by default 10.
+    method_name : str
+        Label of the path method, e.g. ``"OT"``, by default "".
+    device : torch.device | None
+        Device the path is moved to before decoding, by default None.
+    rank_scale : np.ndarray | None
+        Per-feature training SD in original units, ``[F]``. When given, the
+        tables rank features by ``|delta| / rank_scale`` (so channels of
+        different units compare) and rows gain ``delta_sd``; None ranks by
+        ``|delta|`` in original units (the paper), by default None.
 
     Returns
     -------
     dict
-        Keys include ``raw``, ``minimum_viable``, ``gain_weighted``
-        (ranked tables), raw arrays (``_raw_delta``, etc.), and
-        P(win) values (``_p_vals``).
+        Ranked tables ``raw``, ``minimum_viable`` and ``gain_weighted`` with
+        their labels, plus raw arrays (``_raw_delta`` etc.) and ``_p_vals``.
     """
     if isinstance(norm_mean, torch.Tensor):
         norm_mean = norm_mean.cpu().numpy()
@@ -69,10 +91,10 @@ def compute_feedback(
     x_start = x_orig[0]
     x_end = x_orig[-1]
 
-    # ── Signal 1: Raw start → end delta
+    # Signal 1: Raw start → end delta
     raw_delta = x_end - x_start
 
-    # ── Signal 2: Minimum-viable delta (stop at P(win) ≥ 0.5 crossover)
+    # Signal 2: Minimum-viable delta (stop at P(win) ≥ 0.5 crossover)
     cross_idx = np.where(np.diff(np.sign(p_vals - 0.5)))[0]
     if len(cross_idx) > 0:
         threshold_wp = cross_idx[0] + 1
@@ -85,7 +107,7 @@ def compute_feedback(
         mv_p = p_vals[mid]
         mv_label = f"midpoint (P(win)={mv_p:.3f}, no crossing found)"
 
-    # ── Signal 3: P(win)-gain-weighted delta
+    # Signal 3: P(win)-gain-weighted delta
     p_gains = np.diff(p_vals).clip(min=0)
     x_steps = np.diff(x_orig, axis=0)
     if p_gains.sum() > 0:
@@ -93,21 +115,29 @@ def compute_feedback(
     else:
         weighted_delta = raw_delta.copy()
 
-    # ── Build ranked feedback tables
+    # Build ranked feedback tables (raw units, or training SDs if a scale is given):
+    scale = None if rank_scale is None else np.asarray(rank_scale).reshape(-1)
+
     def _rank_table(delta: np.ndarray, label: str):
-        ranked = np.argsort(np.abs(delta))[::-1]
+        size = np.abs(delta) if scale is None else np.abs(delta) / scale
+        # Only features that changed are ranked: ties at zero would fill the
+        # table in arbitrary order (a path that barely moves has no feedback).
+        size = np.where(np.isfinite(size), size, 0.0)
+        ranked = np.argsort(size)[::-1]
+        ranked = ranked[size[ranked] > 0]
         rows = []
         for i in ranked[:top_k]:
-            rows.append(
-                {
-                    "priority": int(np.where(ranked == i)[0][0]) + 1,
-                    "feature": feature_names[i],
-                    "current": float(x_start[i]),
-                    "target": float(x_start[i] + delta[i]),
-                    "delta": float(delta[i]),
-                    "direction": "+" if delta[i] > 0 else "-",
-                }
-            )
+            row = {
+                "priority": int(np.where(ranked == i)[0][0]) + 1,
+                "feature": feature_names[i],
+                "current": float(x_start[i]),
+                "target": float(x_start[i] + delta[i]),
+                "delta": float(delta[i]),
+                "direction": "+" if delta[i] > 0 else "-",
+            }
+            if scale is not None:
+                row["delta_sd"] = float(delta[i] / scale[i])
+            rows.append(row)
         return rows, label
 
     raw_rows, raw_lbl = _rank_table(raw_delta, "Full path  (start -> end)")
@@ -133,7 +163,16 @@ def compute_feedback(
 
 
 def print_feedback_report(feedback: dict, *, top_k: int = 10) -> None:
-    """Pretty-print the three-signal feedback table to stdout."""
+    """
+    Print the three ranked feedback tables to stdout.
+
+    Parameters
+    ----------
+    feedback : dict
+        Output of :func:`compute_feedback`.
+    top_k : int
+        Rows printed per table, by default 10.
+    """
     method = feedback.get("method", "")
     header = f"  {'Feature':<22}  {'Current':>9}  {'Target':>9}  {'Delta':>9}"
     sep = "  " + "-" * 54

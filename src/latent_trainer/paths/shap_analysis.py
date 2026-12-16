@@ -1,3 +1,12 @@
+"""
+SHAP attribution of the guided VAE's win probability to input features.
+
+``main`` explains P(win) with ``shap.GradientExplainer``. Explainer wrappers
+for the reconstruction error also exist but are not run by ``main``.
+
+Usage: ``uv run --extra cuda python -m latent_trainer.paths.shap_analysis --model_path output/checkpoints/<exp>/best.ckpt --n_background 200 --n_explain 500``
+"""
+
 from __future__ import annotations
 
 import logging
@@ -11,7 +20,7 @@ import torch.nn as nn
 
 from latent_trainer.features.data_utils import load_and_normalize
 from latent_trainer.models.lightning.lit_guided_vae import LitGuidedVAE
-from latent_trainer.paths.data import FEATURE_NAMES
+from latent_trainer.paths.data import FEATURE_NAMES, build_granular_feature_names
 from latent_trainer.settings import DATA_DIR, LOGGING_FORMAT, PLOTS_DIR
 
 logger = logging.getLogger(__name__)
@@ -28,6 +37,19 @@ _GROUP_COLORS = {
 
 
 def _feature_group(name: str) -> str:
+    """
+    Return the feature group (temporal block prefix) of a feature name.
+
+    Parameters
+    ----------
+    name : str
+        Feature name.
+
+    Returns
+    -------
+    str
+        The first matching prefix in ``_GROUPS``, else ``"meta"``.
+    """
     for g in _GROUPS:
         if name.startswith(g):
             return g
@@ -35,11 +57,17 @@ def _feature_group(name: str) -> str:
 
 
 def _disable_inplace_ops(module: nn.Module) -> None:
-    """Set inplace=False on all activation functions.
+    """
+    Set inplace=False on all activation functions.
 
     shap.DeepExplainer installs backward hooks that are incompatible with
     inplace operations (ReLU(inplace=True) etc.).  This must be called before
     creating the explainer.
+
+    Parameters
+    ----------
+    module : nn.Module
+        Model whose activations are modified in place.
     """
     for m in module.modules():
         if hasattr(m, "inplace") and m.inplace:
@@ -47,7 +75,14 @@ def _disable_inplace_ops(module: nn.Module) -> None:
 
 
 class PWinExplainer(nn.Module):
-    """[batch, 2*input_dim] → [batch, 1]  P(win)."""
+    """
+    Map flattened features ``[B, 2 * input_dim]`` to P(win) ``[B, 1]``.
+
+    Parameters
+    ----------
+    guided_vae : LitGuidedVAE
+        Trained model.
+    """
 
     def __init__(self, guided_vae: LitGuidedVAE) -> None:
         super().__init__()
@@ -57,6 +92,19 @@ class PWinExplainer(nn.Module):
         _disable_inplace_ops(self.vae)
 
     def forward(self, X_flat: torch.Tensor) -> torch.Tensor:
+        """
+        Encode both players and return P(player 1 wins).
+
+        Parameters
+        ----------
+        X_flat : torch.Tensor
+            Normalised features of both players, flattened to ``[B, 2 * input_dim]``.
+
+        Returns
+        -------
+        torch.Tensor
+            Win probability, ``[B, 1]``.
+        """
         batch = X_flat.shape[0]
         X = X_flat.view(batch, 2, self.vae.model.input_dim)
         mu, _ = self.vae.model.encode(X)
@@ -64,7 +112,14 @@ class PWinExplainer(nn.Module):
 
 
 class ReconExplainer(nn.Module):
-    """[batch, 2*input_dim] → [batch, 1]  total MSE for player 0 (original scale)."""
+    """
+    Map flattened features to player 1's total reconstruction MSE ``[B, 1]``.
+
+    Parameters
+    ----------
+    guided_vae : LitGuidedVAE
+        Trained model.
+    """
 
     def __init__(self, guided_vae: LitGuidedVAE) -> None:
         super().__init__()
@@ -74,6 +129,19 @@ class ReconExplainer(nn.Module):
         _disable_inplace_ops(self.vae)
 
     def forward(self, X_flat: torch.Tensor) -> torch.Tensor:
+        """
+        Return player 1's mean squared reconstruction error.
+
+        Parameters
+        ----------
+        X_flat : torch.Tensor
+            Normalised features of both players, flattened to ``[B, 2 * input_dim]``.
+
+        Returns
+        -------
+        torch.Tensor
+            MSE, ``[B, 1]``.
+        """
         batch = X_flat.shape[0]
         input_dim = self.vae.model.input_dim
         X = X_flat.view(batch, 2, input_dim)
@@ -90,7 +158,14 @@ class ReconExplainer(nn.Module):
 
 
 class ReconPerFeatureExplainer(nn.Module):
-    """[batch, 2*input_dim] → [batch, input_dim]  per-feature squared error (player 0)."""
+    """
+    Map flattened features to player 1's per-feature squared error ``[B, input_dim]``.
+
+    Parameters
+    ----------
+    guided_vae : LitGuidedVAE
+        Trained model.
+    """
 
     def __init__(self, guided_vae: LitGuidedVAE) -> None:
         super().__init__()
@@ -100,6 +175,19 @@ class ReconPerFeatureExplainer(nn.Module):
         _disable_inplace_ops(self.vae)
 
     def forward(self, X_flat: torch.Tensor) -> torch.Tensor:
+        """
+        Return player 1's per-feature squared reconstruction error.
+
+        Parameters
+        ----------
+        X_flat : torch.Tensor
+            Normalised features of both players, flattened to ``[B, 2 * input_dim]``.
+
+        Returns
+        -------
+        torch.Tensor
+            Squared errors, ``[B, input_dim]``.
+        """
         batch = X_flat.shape[0]
         input_dim = self.vae.model.input_dim
         X = X_flat.view(batch, 2, input_dim)
@@ -120,13 +208,33 @@ def _run_explainer(
     background: torch.Tensor,
     explain_set: torch.Tensor,
 ) -> np.ndarray:
-    """Compute SHAP values using GradientExplainer.
+    """
+    Compute SHAP values using GradientExplainer.
 
     GradientExplainer uses plain autograd (integrated gradients over
     interpolated inputs) and handles any differentiable architecture,
     including models with LayerNorm — which DeepExplainer does not support
     correctly (it lacks a custom backward rule for LayerNorm, causing the
     additivity check to fail with large errors).
+
+    Parameters
+    ----------
+    model : nn.Module
+        Differentiable model to explain.
+    background : torch.Tensor
+        Background (reference) inputs.
+    explain_set : torch.Tensor
+        Inputs to explain.
+
+    Returns
+    -------
+    np.ndarray
+        SHAP values per explained input and feature.
+
+    Raises
+    ------
+    ImportError
+        If ``shap`` is not installed.
     """
     try:
         import shap
@@ -152,13 +260,36 @@ def _bar_chart(
     first_label: str = "Player 0",
     second_label: str = "Player 1",
 ) -> None:
+    """
+    Plot the ``top_k`` features by importance as a horizontal bar chart.
+
+    Parameters
+    ----------
+    importances : np.ndarray
+        Importance per feature (e.g. mean |SHAP|).
+    feature_names : list[str]
+        Feature names.
+    top_k : int
+        Features shown.
+    title : str
+        Plot title.
+    xlabel : str
+        x-axis label.
+    save_path : Path
+        Output file.
+    second_importances : np.ndarray | None
+        Optional second series (e.g. player 2) drawn alongside, by default None.
+    first_label : str
+        Legend label of the first series, by default "Player 0".
+    second_label : str
+        Legend label of the second series, by default "Player 1".
+    """
     imp1d = np.asarray(importances).ravel()
     order = np.argsort(imp1d)[::-1][:top_k][::-1]
-
     def _strip_group(name: str) -> str:
         for g in _GROUPS:
             if name.startswith(g + "_"):
-                return name[len(g) + 1 :]
+                return name[len(g) + 1:]
         return name
 
     raw_names = [str(feature_names[int(i)]) for i in order]
@@ -218,6 +349,24 @@ def _beeswarm(
     top_k: int,
     save_path: Path,
 ) -> None:
+    """
+    Plot a SHAP beeswarm of the ``top_k`` features.
+
+    Parameters
+    ----------
+    shap_vals : np.ndarray
+        SHAP values, ``[N, 2 * input_dim]``.
+    X_flat : np.ndarray
+        Explained inputs, ``[N, 2 * input_dim]``.
+    feature_names : list[str]
+        Feature names of one player.
+    input_dim : int
+        Features per player.
+    top_k : int
+        Features shown.
+    save_path : Path
+        Output file.
+    """
     shap_p0 = shap_vals[:, :input_dim]
     X_p0 = X_flat[:, :input_dim]
     order = np.argsort(np.abs(shap_p0).mean(0))[::-1][:top_k]
@@ -259,6 +408,24 @@ def analyze_pwin(
     top_k: int,
     output_dir: Path,
 ) -> None:
+    """
+    Explain P(win) with SHAP and save bar and beeswarm plots.
+
+    Parameters
+    ----------
+    guided_vae : LitGuidedVAE
+        Trained model.
+    background : torch.Tensor
+        Background inputs, ``[N_bg, 2, F]``.
+    explain_set : torch.Tensor
+        Inputs to explain, ``[N, 2, F]``.
+    feature_names : list[str]
+        Feature names of one player.
+    top_k : int
+        Features shown in the plots.
+    output_dir : Path
+        Directory for the plots.
+    """
     input_dim = guided_vae.model.input_dim
     bg_flat = background.reshape(len(background), -1)
     ex_flat = explain_set.reshape(len(explain_set), -1)
@@ -356,6 +523,16 @@ def analyze_pwin(
     type=click.Path(path_type=Path, resolve_path=True),
     help="Directory to save SHAP plots.",
 )
+@click.option(
+    "--max_input_dim",
+    type=int,
+    default=None,
+    help=(
+        "Truncate the loaded feature tensor to its first N columns before "
+        "explaining -- for a checkpoint trained on a truncated bin-count "
+        "cutoff (e.g. the k18 granular checkpoint, 703 of 781 dims)."
+    ),
+)
 def main(
     model_path: Path,
     dataset_filename: str,
@@ -363,8 +540,29 @@ def main(
     n_explain: int,
     top_k: int,
     output_dir: Path,
+    max_input_dim: int | None,
 ) -> None:
-    """SHAP attribution analysis for the GuidedVAE (P(win) and/or reconstruction)."""
+    """
+    Run the SHAP attribution of P(win) for a guided VAE checkpoint.
+
+    Parameters
+    ----------
+    model_path : Path
+        Guided VAE checkpoint.
+    dataset_filename : str
+        Dense cache file name inside ``DATA_DIR``.
+    n_background : int
+        Background samples (more is more accurate and slower).
+    n_explain : int
+        Test samples to explain.
+    top_k : int
+        Features shown in the plots.
+    output_dir : Path
+        Directory for the SHAP plots.
+    max_input_dim : int | None
+        Keep only the first N feature columns, for checkpoints trained on a
+        truncated cache.
+    """
     logging.basicConfig(level=logging.INFO, format=LOGGING_FORMAT)
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -374,6 +572,9 @@ def main(
 
     logger.info("Loading dataset...")
     data = load_and_normalize(cached_dataset_filepath=DATA_DIR / dataset_filename)
+    if max_input_dim is not None:
+        data.test_X = data.test_X[..., :max_input_dim]
+        logger.info("Truncated features to first %d columns (max_input_dim).", max_input_dim)
 
     rng = np.random.default_rng(42)
     n_test = len(data.test_X)
@@ -384,11 +585,18 @@ def main(
     input_dim = guided_vae.model.input_dim
     feature_names: list[str] = FEATURE_NAMES
     if len(feature_names) != input_dim:
-        logger.warning(
-            f"FEATURE_NAMES length ({len(feature_names)}) != model input_dim ({input_dim}). "
-            "Using generic names."
-        )
-        feature_names = [f"feat_{i}" for i in range(input_dim)]
+        if (input_dim - 1) % 39 == 0:
+            feature_names = build_granular_feature_names(n_bins=(input_dim - 1) // 39)
+            logger.info(
+                f"FEATURE_NAMES length ({len(FEATURE_NAMES)}) != model input_dim "
+                f"({input_dim}); using granular bin names instead."
+            )
+        else:
+            logger.warning(
+                f"FEATURE_NAMES length ({len(FEATURE_NAMES)}) != model input_dim ({input_dim}). "
+                "Using generic names."
+            )
+            feature_names = [f"feat_{i}" for i in range(input_dim)]
 
     logger.info(
         f"input_dim={input_dim}  background={len(background)}  explain={len(explain_set)}"

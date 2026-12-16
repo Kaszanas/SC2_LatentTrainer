@@ -6,10 +6,11 @@ readme = "README.md"
 requires-python = ">=3.11"
 
 dependencies = [
-    "click>=8.3.0",
-    "lightning==2.6.1",
+    "click>=8.5.0",
+    "lightning>=2.6.5",
     "matplotlib>=3.10.7",
     "mlflow>=3.9.0",
+    "numba>=0.60.0",
     "numpy>=2.4.2",
     "optuna>=4.5.0",
     "optuna-dashboard>=0.19.0",
@@ -21,10 +22,10 @@ dependencies = [
     "sc2-datasets",
     "scikit-learn>=1.7.2",
     "seaborn>=0.13.2",
+    "shap>=0.51.0",
     "tensorboard>=2.20.0",
     "tensorboardx>=2.6.4",
-    "umap-learn>=0.5.12",
-    "shap>=0.51.0",
+    "umap-learn>=0.5.11",
 ]
 
 [dependency-groups]
@@ -51,19 +52,45 @@ dev = [
 # Dependencies for the CPU build (installed with uv sync --extra cpu)
 cpu = ["torch>=2.7.0", "torchvision>=0.22.0"]
 
-# Dependencies for the CUDA build (installed with uv sync --extra cuda)
-cuda = ["torch>=2.7.0", "torchvision>=0.22.0"]
+# Dependencies for the CUDA build (installed with uv sync --extra cuda).
+# triton-windows backs torch.compile on Windows; 3.6 pairs with torch 2.10.
+cuda = [
+    "torch>=2.7.0",
+    "torchvision>=0.22.0",
+    "triton-windows>=3.6,<3.7; sys_platform == 'win32'",
+]
 
-# uv-specific configuration:
+# --- uv-specific configuration ---
 [tool.uv]
 # This prevents installing both CPU and CUDA builds simultaneously
 conflicts = [[{ extra = "cpu" }, { extra = "cuda" }]]
+# uv resolves a universal lock across all platforms by default. This project
+# only ever runs on Windows (CUDA training rig) or Linux (CI/cluster); macOS
+# wheel availability for some deps (e.g. shap) forces an unrelated Python
+# version floor there and breaks resolution for platforms nobody uses.
+environments = [
+    "sys_platform == 'win32'",
+    "sys_platform == 'linux'",
+]
 
 [tool.ruff]
 exclude = [".venv"]
 line-length = 88
 extend-exclude = ["src/sc2_combat_detector/proto", "src/proto"]
-lint.extend-select = ["I"]
+# Docstrings: numpy convention, summary on the second line,
+# every argument described.
+lint.extend-select = ["I", "D", "D213", "D417"]
+# Constructor args are documented in the class docstring.
+lint.ignore = ["D105", "D107"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "numpy"
+
+[tool.ruff.lint.per-file-ignores]
+# Tests: one-line summary per test/fixture; fixture args need no Parameters section.
+"tests/**" = ["D100", "D104", "D417"]
+# Separate standalone project with its own tooling.
+"experiments/**" = ["D"]
 
 
 [build-system]
@@ -82,7 +109,7 @@ torchvision = [
 ]
 
 
-# Index Definitions:
+# --- Index Definitions ---
 # ... PyTorch index definitions ...
 [[tool.uv.index]]
 name = "pytorch-cpu"

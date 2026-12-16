@@ -119,10 +119,15 @@ ENV/
 # mkdocs build dir
 site/
 
-data/
+# Data is regenerable, except the split manifest that fixes the reported splits:
+data/*
+!data/splits.json
+# Nested data directories (e.g. experiments/data/) stay ignored entirely:
+*/**/data/
 
-# Model outputs (regenerable)
+# Model outputs (regenerable) and archived runs
 output/
+archive/
 *.pth
 *.ckpt
 
@@ -136,3 +141,11 @@ ray_tmp/
 *.db
 
 *.png
+
+# serving/: runtime artifacts from actually running the API/CLI locally --
+# not source, must not ship in a commit meant for someone else to clone.
+serving/api_results/
+serving/sc2_extractor_dependencies/
+serving/replays/
+
+responses_questionnaire/
