@@ -198,3 +198,24 @@ def test_tail_override_scores_every_model_on_the_same_ticks():
     overridden = predict_ticks(model, split, IDS, CPU, drop_tail_frac=0.0)
     assert len(shorter) < len(own)
     pd.testing.assert_frame_equal(own, overridden)
+
+
+def test_used_parameters_skip_the_unused_event_pathway():
+    """Stats-only builds the event modules but never calls them; they are not counted."""
+    from test_event_guided_vae import _batch as event_batch
+    from test_event_guided_vae import _module as event_module
+    from test_event_guided_vae import _split as event_split
+
+    from latent_trainer.evaluation.architectures import used_parameters
+
+    split = event_split()
+    batch = event_batch(split, range(4))
+    default = event_module(split)
+    stats_only = event_module(split, level1_mode="stats_only")
+
+    def total(module):
+        return sum(p.numel() for p in module.model.parameters())
+
+    assert total(default) == total(stats_only)
+    assert used_parameters(default.model, batch) == total(default)
+    assert used_parameters(stats_only.model, batch) < total(stats_only)

@@ -16,6 +16,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import torch
 
 from latent_trainer.evaluation.compare import at_times
 from latent_trainer.evaluation.metrics import ECE_BINS, auc, sigmoid
@@ -417,3 +418,37 @@ def select(
         },
         "checks": checks,
     }
+
+
+def used_parameters(vae: torch.nn.Module, batch: dict) -> int:
+    """
+    Count the parameters a model's forward pass actually uses.
+
+    One forward pass on a batch, then a gradient of the sum of every output
+    the training losses read (latent mean and log-variance, reconstruction,
+    outcome logit). Modules a variant builds but never calls (the event
+    pathway of the stats-only row) get no gradient and are not counted.
+
+    Parameters
+    ----------
+    vae : torch.nn.Module
+        ``suEventGuidedVAE`` (the Lightning module's ``model``).
+    batch : dict
+        A collated batch on the model's device.
+
+    Returns
+    -------
+    int
+        Number of scalar parameters that receive a gradient.
+    """
+    params = [p for p in vae.parameters() if p.requires_grad]
+    was_training = vae.training
+    vae.eval()
+    with torch.enable_grad():
+        out = vae(batch)
+        total = sum(
+            out[key].float().sum() for key in ("mu", "logvar", "recon", "logit")
+        )
+        grads = torch.autograd.grad(total, params, allow_unused=True)
+    vae.train(was_training)
+    return int(sum(p.numel() for p, g in zip(params, grads) if g is not None))

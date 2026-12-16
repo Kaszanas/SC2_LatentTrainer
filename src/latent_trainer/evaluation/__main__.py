@@ -668,6 +668,32 @@ def _logged_at_epoch(client: MlflowClient, run_id: str, key: str, epoch: int) ->
     return float(values[-1]) if values else float("nan")
 
 
+def _params_used(model, bundle: EventDataBundle, device: torch.device) -> int:
+    """
+    Count the parameters a model uses, on one validation batch.
+
+    Parameters
+    ----------
+    model : LitEventGuidedVAE
+        Loaded model on ``device``.
+    bundle : EventDataBundle
+        The training cache (its validation split serves the batch).
+    device : torch.device
+        Device of the model.
+
+    Returns
+    -------
+    int
+        Parameters that receive a gradient (see ``used_parameters``).
+    """
+    from latent_trainer.evaluation.architectures import used_parameters
+    from latent_trainer.evaluation.predict import _loader
+
+    _, loader = _loader(model, bundle.val, None, batch_size=4)
+    batch = {key: value.to(device) for key, value in next(iter(loader)).items()}
+    return used_parameters(model.model, batch)
+
+
 def _score_run(
     run: dict,
     bundle: EventDataBundle,
@@ -711,6 +737,10 @@ def _score_run(
             and info["tail_frac"] == EVAL_TAIL_FRAC
         )
         if same:
+            if "params_used" not in info:
+                model = load_event_model(run["checkpoint"], device)
+                info["params_used"] = _params_used(model, bundle, device)
+                info_path.write_text(json.dumps(info, indent=2))
             return pd.read_parquet(ticks_path), info
     model = load_event_model(run["checkpoint"], device)
     checkpoint = torch.load(run["checkpoint"], map_location="cpu", weights_only=False)
@@ -734,6 +764,7 @@ def _score_run(
         "tail_frac": EVAL_TAIL_FRAC,
         "epoch": epoch,
         "params": sum(p.numel() for p in model.model.parameters()),
+        "params_used": _params_used(model, bundle, device),
         "recon_mse": float(recon_mse),
         "forecast_loss": _logged_at_epoch(
             client, run["run_id"], "val_forecast_loss", epoch
@@ -870,7 +901,14 @@ def compare_architectures(
 
     out_dir = OUTPUT_DIR / "eval" / "architectures_val"
     out_dir.mkdir(parents=True, exist_ok=True)
-    facts = ("params", "recon_mse", "forecast_loss", "s_per_epoch", "epoch")
+    facts = (
+        "params",
+        "params_used",
+        "recon_mse",
+        "forecast_loss",
+        "s_per_epoch",
+        "epoch",
+    )
     per_seed_rows, curve_rows = [], []
     for row in order:
         for frame, info in zip(ticks[row], infos[row], strict=True):
@@ -916,7 +954,9 @@ def compare_architectures(
             "servable": True if row == "A1" else ABLATIONS[row]["servable"],
             "n_seeds": len(mine),
             "served_seed": served[row],
-            "params": int(mine["params"].iloc[0]),
+            # Parameters the forward pass uses; the total includes built-but-unused ones:
+            "params": int(mine["params_used"].iloc[0]),
+            "params_total": int(mine["params"].iloc[0]),
         }
         for metric in metrics_listed:
             record[f"{metric}_mean"] = float(mine[metric].mean())
