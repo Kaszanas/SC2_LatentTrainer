@@ -3172,6 +3172,337 @@ def staircase_order(
     click.echo(f"Done. Outputs in {out_dir}/")
 
 
+@cli.command("free-swap")
+@click.option(
+    "--results",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    required=True,
+    help="final_results.json of the experiment.",
+)
+@click.option(
+    "--advice_run",
+    default="advice_outcome_val_controllable_allmoments",
+    show_default=True,
+    help="advice-outcome folder whose moment states and advice are read.",
+)
+@click.option(
+    "--graded",
+    default="neural_flow,gradient_ascent",
+    show_default=True,
+    help="Strategies whose swapped advice is also scored against real outcomes.",
+)
+@click.option("--k", type=int, default=15, show_default=True)
+@click.option("--n_boot", type=int, default=500, show_default=True)
+@click.option("--seed", type=int, default=42, show_default=True)
+def free_swap(
+    results: Path, advice_run: str, graded: str, k: int, n_boot: int, seed: int
+) -> None:
+    """
+    Test whether winners' free dims at the path end change the advice (val).
+
+    Every strategy path ends with the player's own free dims. The end's free
+    dims are replaced by the mean of its ``k`` nearest training winners (and,
+    as the control, losers) of the same matchup at the anchor, nearest by
+    supervised dims. Each version is decoded at the next tick, as in
+    advice-outcome. Reported: how much the advice changes (cosine, size, top
+    channel), and for ``--graded`` strategies whether the swapped advice
+    predicts real wins better (``won ~ logit_p + alignment``, games
+    resampled, shuffled partners of the same time bucket and matchup).
+
+    Reading rule, fixed before the run: the free dims matter for the advice
+    only if ``winners - original`` for the flow has an interval above 0.
+
+    Parameters
+    ----------
+    results : Path
+        ``final_results.json`` of the experiment.
+    advice_run : str
+        advice-outcome folder (validation, all moments).
+    graded : str
+        Comma-separated strategies scored against real outcomes.
+    k : int
+        Training neighbours per side.
+    n_boot : int
+        Bootstrap resamples of games.
+    seed : int
+        Seed of the shuffles and bootstrap.
+
+    Raises
+    ------
+    click.ClickException
+        If an input is missing or the advice run is not on validation.
+    """
+    import pickle
+
+    import numpy as np
+
+    from latent_trainer.evaluation.advice_outcome import (
+        alignment,
+        compare_sources,
+        decode_next,
+        evaluate_source,
+        shuffled_partner,
+    )
+    from latent_trainer.evaluation.free_swap import (
+        PAIRS,
+        VARIANTS,
+        advice_parts,
+        compare_advice,
+        describe,
+        nearest_free,
+        side_bank,
+        swap_free,
+    )
+    from latent_trainer.paths.latents import TickLatents
+    from latent_trainer.paths.neighbours import StateCache
+
+    info = json.loads(results.read_text())
+    served = int(info["served"]["seed"])
+    experiment_dir = OUTPUT_DIR / "eval" / results.parent.name
+    out_dir = split_dir(experiment_dir, "free_swap", "val")
+    advice_dir = experiment_dir / advice_run
+    needed = [advice_dir / n for n in ("states.parquet", "run_info.json", "advice.npz")]
+    for path in needed:
+        if not path.exists():
+            raise click.ClickException(f"{path} missing.")
+    advice_info = json.loads(needed[1].read_text())
+    if advice_info["split"] != "val":
+        raise click.ClickException("free-swap reads a validation advice run only.")
+    run_dir = split_dir(experiment_dir, "paths", "val") / advice_info["strategy_run"]
+    train_stem = experiment_dir / "latents" / f"train_s{served}"
+    for path in (run_dir / "report.pkl", run_dir / "samples.csv"):
+        if not path.exists():
+            raise click.ClickException(f"{path} missing.")
+    rng = np.random.default_rng(seed)
+
+    click.echo("Loading latents, paths and model ...")
+    train = TickLatents.load(train_stem)
+    train_cache = StateCache(train)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    vae = cast(
+        suEventGuidedVAE, load_event_model(info["served"]["checkpoint"], device).model
+    )
+    sup = int(vae.supervised_dim)
+    if sup != train.supervised_dim:
+        raise click.ClickException("Training latents come from another model.")
+    kept = list(vae.transform.output_names)
+    names = list(advice_info["channels"])
+    kept_index = np.array([kept.index(name) for name in names])
+
+    # Moment states of the advice run, with its saved change, scale and advice:
+    all_states = pd.read_parquet(needed[0])
+    moment_rows = np.flatnonzero(all_states["anchor_set"].to_numpy() == "moments")
+    states = all_states.iloc[moment_rows].reset_index(drop=True)
+    saved = np.load(needed[2])
+    observed, scale = saved["observed"][moment_rows], saved["scale"][moment_rows]
+    report = pickle.loads((run_dir / "report.pkl").read_bytes())
+    samples = pd.read_csv(run_dir / "samples.csv").set_index("sample_idx")
+    at_key = {
+        (int(g), int(p), round(float(t), 3)): i
+        for i, g, p, t in zip(
+            states.index, states["game"], states["player"], states["start_s"]
+        )
+    }
+    position = {
+        int(idx): at_key[key]
+        for idx, key in zip(
+            samples.index,
+            zip(
+                samples["game"].astype(int),
+                samples["player"].astype(int),
+                samples["start_s"].astype(float).round(3),
+            ),
+        )
+        if key in at_key
+    }
+    methods = [
+        name
+        for name in dict.fromkeys(r.method_name for r in report.results)
+        if not name.startswith("staircase_")
+    ]
+    graded_list = [m for m in graded.split(",") if m]
+    missing = sorted(set(graded_list) - set(methods))
+    if missing:
+        raise click.ClickException(f"Not in {run_dir.name}: {missing}")
+    n, n_channels = len(states), len(names)
+    advice = {
+        m: {v: np.full((n, n_channels), np.nan) for v in VARIANTS} for m in methods
+    }
+    banks: dict[tuple, object] = {}
+    started = time.time()
+    for result in report.results:
+        method = result.method_name
+        i = position.get(int(result.sample_idx))
+        if method not in advice or i is None or result.error is not None:
+            continue
+        anchor_s = float(states.at[i, "anchor_s"])
+        key = (anchor_s, states.at[i, "race"], states.at[i, "opponent"])
+        if key not in banks:
+            banks[key] = side_bank(train, train_cache, *key)
+        bank = banks[key]
+        start = np.asarray(result.path_z[0], dtype=np.float64)
+        end = np.asarray(result.path_z[-1], dtype=np.float64)
+        ends = [end] + [
+            swap_free(
+                end,
+                nearest_free(bank.supervised[won], bank.free[won], end[:sup], k),
+                sup,
+            )
+            for won in (True, False)
+        ]
+        if not np.isfinite(np.stack(ends)).all():
+            continue
+        race = int(samples.at[int(result.sample_idx), "race"])
+        decoded = decode_next(vae, np.stack([start, *ends]), anchor_s, race)
+        for v, variant in enumerate(VARIANTS):
+            advice[method][variant][i] = (decoded[v + 1] - decoded[0])[kept_index]
+    click.echo(
+        f"Swapped advice for {len(methods)} strategies on {n} moment states "
+        f"({len(banks)} banks) in {time.time() - started:.0f} s"
+    )
+    # The original advice must be the advice run's:
+    gaps = {
+        m: float(np.nanmax(np.abs(advice[m]["original"] - saved[m][moment_rows])))
+        for m in methods
+    }
+    click.echo(
+        f"  max difference from the advice run's advice: {max(gaps.values()):.3g}"
+    )
+
+    # Descriptive: how much the swap changes each strategy's advice.
+    per_moment, describe_rows = [], []
+    for method in methods:
+        rows = []
+        for i in range(n):
+            if not np.isfinite(advice[method]["original"][i]).any():
+                continue
+            row = {"state": i, "game": int(states.at[i, "game"]), "method": method}
+            for first, second in PAIRS:
+                measures = compare_advice(
+                    advice[method][first][i], advice[method][second][i], scale[i]
+                )
+                row |= {f"{name}_{first}_{second}": v for name, v in measures.items()}
+            rows.append(
+                row | advice_parts(*(advice[method][v][i] for v in VARIANTS), scale[i])
+            )
+        frame = pd.DataFrame(rows)
+        columns = [c for c in frame.columns if c not in ("state", "game", "method")]
+        describe_rows.append(
+            describe(frame, columns, rng, n_boot).assign(method=method)
+        )
+        per_moment.append(frame)
+
+    # Real outcomes: own and shuffled alignment of each version.
+    group = (
+        (states["anchor_s"] // float(advice_info["window_s"])).astype(int).astype(str)
+        + "|"
+        + states["race"].astype(str)
+        + "|"
+        + states["opponent"].astype(str)
+    ).to_numpy()
+    games = states["game"].to_numpy()
+    base = states[["game", "player", "start_s", "won", "logit_p"]].copy()
+    population = saved["A"][moment_rows]
+    base["align_A"] = [
+        alignment(observed[i], population[i], scale[i]) for i in range(n)
+    ]
+    summary_rows, compare_rows, graded_frames = [], [], []
+    for method in graded_list:
+        frame = base.copy()
+        has = np.flatnonzero(np.isfinite(advice[method]["original"]).any(axis=1))
+        partner = np.full(n, -1)
+        found = shuffled_partner(group[has], games[has], rng)
+        partner[has[found >= 0]] = has[found[found >= 0]]
+        for variant in VARIANTS:
+            vectors = advice[method][variant]
+            frame[f"align_{variant}"] = [
+                alignment(observed[i], vectors[i], scale[i]) for i in range(n)
+            ]
+            frame[f"null_{variant}"] = [
+                alignment(observed[i], vectors[j], scale[i]) if j >= 0 else np.nan
+                for i, j in enumerate(partner)
+            ]
+        frame = frame.dropna(subset=[f"align_{v}" for v in VARIANTS])
+        for variant in VARIANTS:
+            summary_rows.append(
+                {"method": method, "version": variant}
+                | evaluate_source(
+                    frame, f"align_{variant}", f"null_{variant}", rng, n_boot
+                )
+            )
+        for first, second in (
+            ("winners", "original"),
+            ("winners", "losers"),
+            ("winners", "A"),
+        ):
+            compare_rows.append(
+                {"method": method, "first": first, "second": second}
+                | compare_sources(
+                    frame, f"align_{first}", f"align_{second}", rng, n_boot
+                )
+            )
+        graded_frames.append(frame.assign(method=method))
+
+    compare_table = pd.DataFrame(compare_rows)
+    decisive = compare_table[
+        (compare_table["method"] == "neural_flow")
+        & (compare_table["first"] == "winners")
+        & (compare_table["second"] == "original")
+    ]
+    verdict = (
+        "free dims change the advice's link with real wins"
+        if len(decisive) and float(decisive["low"].iloc[0]) > 0
+        else "no evidence that winners' free dims improve the advice"
+    )
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    describe_table = pd.concat(describe_rows, ignore_index=True)
+    describe_table.to_csv(out_dir / "describe.csv", index=False)
+    summary_table = pd.DataFrame(summary_rows)
+    summary_table.to_csv(out_dir / "summary.csv", index=False)
+    compare_table.to_csv(out_dir / "compare.csv", index=False)
+    pd.concat(per_moment, ignore_index=True).to_parquet(out_dir / "per_moment.parquet")
+    if graded_frames:
+        pd.concat(graded_frames).to_parquet(out_dir / "graded.parquet")
+    (out_dir / "run_info.json").write_text(
+        json.dumps(
+            {
+                "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "results": str(results),
+                "split": "val",
+                "served_seed": served,
+                "advice_run": advice_run,
+                "strategy_run": advice_info["strategy_run"],
+                "window_s": advice_info["window_s"],
+                "k": k,
+                "n_boot": n_boot,
+                "seed": seed,
+                "methods": methods,
+                "graded": graded_list,
+                "channels": names,
+                "max_gap_from_advice_run": gaps,
+                "reading_rule": (
+                    "the free dims matter for the advice only if winners minus "
+                    "original for neural_flow has a 95% interval above 0"
+                ),
+                "verdict": verdict,
+            },
+            indent=2,
+        )
+    )
+    with pd.option_context("display.width", 220, "display.max_columns", 30):
+        click.echo("\nHow much the swap changes the advice (median; share for top1):")
+        click.echo(describe_table.round(3).to_string())
+        click.echo("\nAlignment coefficient per version (log-odds per unit, adjusted):")
+        columns = ["method", "version", "n", "coef", "coef_low", "coef_high"]
+        columns += ["coef_minus_shuffled", "coef_minus_shuffled_low"]
+        click.echo(summary_table[columns].round(3).to_string())
+        click.echo("\nPaired differences (95% interval):")
+        click.echo(compare_table.round(3).to_string())
+    click.echo(f"\nVerdict (rule fixed before the run): {verdict}")
+    click.echo(f"Done. Outputs in {out_dir}/")
+
+
 @cli.command("free-probe")
 @click.option(
     "--results",

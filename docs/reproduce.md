@@ -81,6 +81,7 @@ result of the hyperparameter search, so the search is not repeated (section 7).
 | served | `strategies` | Strategies at 5 min, 10 min, 400 drawn moments, and every moment: linear (centroid, k-NN), OT, gradient ascent, flow, coordinate ascent, and a staircase of each of the first five; 60 points per path |
 | served | `parts`, `advice`, `feedback` | Causes (A), neighbours (C), pricing (B), the real-outcome advice test, the feedback report |
 | served | `staircase_order` | Each staircase step as advice on its own, scored against real outcomes over 2 and 1 min |
+| served | `free_swap` | Path ends with the free dims of nearby train winners (or losers): how much the advice changes, and whether it then predicts real wins better |
 | seeds | `seed_<k>_flow`, `seed_<k>_paths` | The same strategies with each of the other 4 seeds, each with its own flow |
 | seeds | `strategies_5seed` | Mean ± std over the 5 seeds |
 | seeds | `path_geometry` | Shape, focus and personalisation of every path, and their link with real outcomes |

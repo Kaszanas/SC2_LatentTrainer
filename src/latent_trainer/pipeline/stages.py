@@ -728,6 +728,20 @@ def _staircase_order(split: str, tag: str) -> Callable[[Context], list[Step]]:
     return build
 
 
+def _free_swap(ctx: Context) -> list[Step]:
+    """
+    Swap winners' free dims into the path ends and score the advice again.
+
+    Parameters
+    ----------
+    ctx : Context
+        Paths and settings.
+    """
+    _, results = _served(ctx)
+    advice_run = _advice_name("val", "all", "controllable")
+    return [Run(EVALUATION, ("free-swap", *results, "--advice_run", advice_run))]
+
+
 def _feedback(split: str, tag: str) -> Callable[[Context], list[Step]]:
     """
     Return the builder of the feedback report on a split.
@@ -983,6 +997,7 @@ def all_stages(rows: tuple[str, ...] = tuple(ABLATIONS)) -> list[Stage]:
         Stage("parts", "served", _parts("val", "all")),
         Stage("advice", "served", _advice("val", "all", ("controllable", "all"))),
         Stage("staircase_order", "served", _staircase_order("val", "all")),
+        Stage("free_swap", "served", _free_swap),
         Stage("feedback", "served", _feedback("val", "all")),
     ]
     for rank in range(1, OTHER_SEEDS + 1):
