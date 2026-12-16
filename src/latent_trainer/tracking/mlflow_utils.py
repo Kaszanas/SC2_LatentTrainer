@@ -319,14 +319,15 @@ def log_artifact(
     if not mlflow_logger.run_id:
         raise ValueError("MLFlow logger must have an active run_id to log artifacts")
 
-    # Log checkpoints as MLFlow artifacts
-    mlflow.set_tracking_uri(mlflow_logger._tracking_uri)
-    with mlflow.start_run(run_id=mlflow_logger.run_id):
-        log_checkpoint_artifacts(
-            checkpoint_dir=checkpoint_dir,
-            tracking_uri=mlflow_logger._tracking_uri,
-        )
-        mlflow.log_artifact(local_path=model_path)
+    # By run id, not as the active run: inside a parent run (the flat final
+    # stage) MLflow refuses to activate a second run.
+    client = MlflowClient(tracking_uri=mlflow_logger._tracking_uri)
+    if checkpoint_dir.exists():
+        client.log_artifacts(mlflow_logger.run_id, str(checkpoint_dir))
+        logger.info(f"MLFlow: logged checkpoints from {checkpoint_dir}")
+    else:
+        logger.warning(f"MLFlow: checkpoint dir {checkpoint_dir} does not exist, skipping")
+    client.log_artifact(mlflow_logger.run_id, str(model_path))
 
     logger.info(f"Training complete.  Model saved to {str(model_path)}")
 

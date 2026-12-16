@@ -1,0 +1,26 @@
+{
+  "params": {
+    "d_model": 128,
+    "n_heads": 2,
+    "n_layers": 2,
+    "ffn_mult": 2,
+    "dropout": 0.2643161696716801,
+    "latent_dim": 32,
+    "supervised_dim": 14,
+    "decoder_width": 256,
+    "learning_rate": 0.0004194369447259595,
+    "weight_decay": 2.2294068219489943e-05,
+    "learning_rate_cls": 1.130853916867706e-05,
+    "weight_decay_cls": 2.555436782895337e-06,
+    "classification_weight": 1.7552802280395121,
+    "kl_beta": 0.0012223897311239508,
+    "batch_size": 16,
+    "max_events_per_slice": 128,
+    "search_objective": 0.547275722026825,
+    "search_trial": 40
+  },
+  "mean": 0.5041387677192688,
+  "std": 0.00937557922564726,
+  "created": "2026-11-29T02:05:33",
+  "cache_sha256": "5272c1bbfbc6175abde040894b0f1a473a245f608ff39ac71e6f4d58dd1ed8d5"
+}

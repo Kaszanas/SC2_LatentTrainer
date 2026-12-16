@@ -1,0 +1,12 @@
+{
+  "note": "Chosen on validation after the pre-fixed rule (first beats a random step) mostly failed (staircase_order_val, 2026-12-07); stated as post hoc. The flow staircase's first step predicts real wins better than its last step at the 2-minute window. Validation: +0.714 [0.305, 1.116]. Tested one-sided, Holm within this file.",
+  "hypotheses": [
+    {
+      "method": "staircase_neural_flow",
+      "first": "first",
+      "second": "last",
+      "window_s": 120,
+      "sign": "+"
+    }
+  ]
+}

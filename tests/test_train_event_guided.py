@@ -42,7 +42,6 @@ PARAMS = {
     "classification_weight": 1.0,
     "kl_beta": 0.1,
     "batch_size": 4,
-    "min_crop_s": 30.0,
     "max_events_per_slice": 8,
 }
 
@@ -98,7 +97,6 @@ def _config(tmp_path, **overrides) -> ExperimentConfig:
         sweep=False,
         experiment_name="unit_event",
         mlflow_tracking_uri=f"sqlite:///{(tmp_path / 'mlflow.db').as_posix()}",
-        val_cutoffs_min=(0.5, 1.0),
         guided_vae_epochs=2,
         search_max_epochs=2,
         precision="32-true",
@@ -109,11 +107,6 @@ def _config(tmp_path, **overrides) -> ExperimentConfig:
 
 
 # Validation settings and the search subset:
-def test_validation_tags_name_the_whole_game_then_each_cutoff():
-    """Tags follow the order of the validation loaders."""
-    assert tev.validation_tags((5.0, 10.0, 15.0)) == ["full", "5min", "10min", "15min"]
-
-
 def test_search_subset_is_seeded_and_sized():
     """The same seed gives the same sorted subset of the requested size."""
     a = tev.search_subset(1000, 0.3, seed=42)
@@ -124,18 +117,15 @@ def test_search_subset_is_seeded_and_sized():
         tev.search_subset(10, 0.0, seed=1)
 
 
-def test_loaders_use_train_and_val_only_with_fixed_cutoffs(tmp_path):
-    """No loader touches the test split; cutoff loaders crop at exactly their loop."""
+def test_loaders_read_whole_games_from_train_and_val_only(tmp_path):
+    """The causal model trains and validates on whole games; no test split."""
     config = _config(tmp_path)
-    train, vals, tags = tev.make_loaders(_bundle(), PARAMS, config, seed=0)
-    assert tags == ["full", "0.5min", "1min"]
-    assert len(vals) == 3
-    assert vals[0].dataset.crop is None
-    for loader, minutes in zip(vals[1:], config.val_cutoffs_min, strict=True):
-        assert loader.dataset.crop == minutes * 60
-        for batch in loader:
-            assert (batch["crop_loop"] == round(minutes * 60 * 22.4)).all()
-    assert train.dataset.crop == "random"
+    bundle = _bundle()
+    train, vals = tev.make_loaders(bundle, PARAMS, config, seed=0)
+    assert len(vals) == 1
+    assert train.dataset.crop is None and vals[0].dataset.crop is None
+    assert train.dataset.split is bundle.train
+    assert vals[0].dataset.split is bundle.val
 
 
 # Search space:
@@ -186,10 +176,10 @@ def test_top_search_configs_are_the_best_completed_trials(tmp_path):
 
 # One run:
 @pytest.mark.parametrize("mode", ["search", "final"])
-def test_training_run_logs_per_setting_metrics_objective_and_provenance(
+def test_training_run_logs_per_tick_metrics_objective_and_provenance(
     tmp_path, monkeypatch, mode
 ):
-    """A run logs every setting, the averaged objective and its provenance."""
+    """A run logs the per-tick metrics, the objective and its provenance."""
     monkeypatch.setattr(tev, "CHECKPOINTS_DIR", tmp_path / "ckpt")
     config = _config(tmp_path)
     metrics = tev.train_event_guided_run(
@@ -201,15 +191,9 @@ def test_training_run_logs_per_setting_metrics_objective_and_provenance(
         mode=mode,
         cache_path=tmp_path / "cache.pt",
     )
-    tags = ["full", "0.5min", "1min"]
-    for tag in tags:
-        assert f"val_cls_loss@{tag}" in metrics and f"val_acc@{tag}" in metrics
-    expected = np.mean(
-        [
-            0.5 * metrics[f"val_vae_loss@{t}"] + 0.5 * metrics[f"val_cls_loss@{t}"]
-            for t in tags
-        ]
-    )
+    for name in ("val_cls_loss", "val_acc", "val_acc_final", "val_forecast_loss"):
+        assert name in metrics, name
+    expected = 0.5 * metrics["val_vae_loss"] + 0.5 * metrics["val_cls_loss"]
     assert metrics["val_objective"] == pytest.approx(expected, rel=1e-5)
     assert np.isfinite(metrics["best_val_objective"])
 

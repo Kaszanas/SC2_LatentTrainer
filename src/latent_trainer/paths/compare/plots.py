@@ -1389,5 +1389,5 @@ def render_all(
                 paths.append(result)
                 print(f"    {label}: {result.name}")
         except Exception as exc:
-            print(f"    WARNING: {label} failed — {exc}")
+            print(f"    WARNING: {label} failed - {exc}")
     return paths

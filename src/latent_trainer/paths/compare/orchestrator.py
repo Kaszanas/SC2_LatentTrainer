@@ -113,7 +113,7 @@ def run_comparison(
 
     n_evaluated = len(sample_indices)
     print(
-        f"  Evaluating {n_evaluated} samples × {len(method_specs)} methods "
+        f"  Evaluating {n_evaluated} samples x {len(method_specs)} methods "
         f"= {n_evaluated * len(method_specs)} runs"
     )
 
@@ -123,7 +123,7 @@ def run_comparison(
     if needs_flow:
         if flow_checkpoint is None:
             print(
-                "  WARNING: neural_flow spec present but no --flow_checkpoint provided — skipping."
+                "  WARNING: neural_flow spec present but no --flow_checkpoint provided - skipping."
             )
             method_specs = [s for s in method_specs if not s.requires_flow_checkpoint]
         else:
@@ -149,7 +149,9 @@ def run_comparison(
             latents_p1=latents_p1,
             chosen=chosen,
         )
-        for spec in method_specs:
+        earlier: dict[str, np.ndarray] = {}
+        # Staircases follow their base strategy's path, so they run last:
+        for spec in sorted(method_specs, key=lambda s: s.strategy == "staircase"):
             result = run_method(
                 spec=spec,
                 ctx=ctx,
@@ -160,13 +162,16 @@ def run_comparison(
                 loss_latents=loss_latents,
                 all_latents=all_latents,
                 win_kde=win_kde,
+                earlier=earlier,
             )
             results.append(result)
+            if result.error is None:
+                earlier[spec.name] = result.path_z
             status = "OK" if result.error is None else "FAIL"
             print(
                 f"  [{run_idx + 1}/{n_evaluated}] sample={chosen} "
                 f"method={spec.name:<22} {status}  "
-                f"P(win): {result.p_win_start:.3f} → {result.p_win_end:.3f}"
+                f"P(win): {result.p_win_start:.3f} -> {result.p_win_end:.3f}"
                 + (
                     f"  crossover@{result.crossover_alpha:.2f}"
                     if result.success

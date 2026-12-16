@@ -195,7 +195,15 @@ EVENT_MODEL_KEYS: tuple[str, ...] = (
     "classification_weight",
     "kl_beta",
 )
-EVENT_DATA_KEYS: tuple[str, ...] = ("batch_size", "min_crop_s", "max_events_per_slice")
+EVENT_DATA_KEYS: tuple[str, ...] = ("batch_size", "max_events_per_slice")
+# Encoder design choices compared by ablation (never searched). The defaults
+# are the model every earlier run trained, so configs without these keys keep
+# their meaning (valid level-1 modes: models.event_guided_vae.LEVEL1_MODES):
+EVENT_ARCH_DEFAULTS: dict[str, object] = {
+    "level1_mode": "query",
+    "joint": False,
+    "adversary_on_mu": False,
+}
 
 
 def get_event_guided_vae_search_space(trial: optuna.Trial) -> dict:
@@ -242,8 +250,8 @@ def get_event_guided_vae_search_space(trial: optuna.Trial) -> dict:
             "classification_weight", 1.0, 50.0, log=True
         ),
         "kl_beta": trial.suggest_float("kl_beta", 1e-3, 1.0, log=True),
-        "batch_size": trial.suggest_categorical("batch_size", [16, 32, 64]),
-        "min_crop_s": trial.suggest_categorical("min_crop_s", [120.0, 180.0, 300.0]),
+        # Whole games (the model is causal) need more memory than crops did.
+        "batch_size": trial.suggest_categorical("batch_size", [16, 32]),
         # Not searched: 128 drops 0.018% of events (busiest slice: 263), while
         # keeping all of them made large configs 3.4x slower per epoch.
         "max_events_per_slice": 128,

@@ -38,9 +38,11 @@ from latent_trainer.configs.search_space import (
 )
 from latent_trainer.hyperparameter_search.guided_vae import (
     run_guided_vae_best,
+    run_guided_vae_final,
     run_guided_vae_hyperparameter_search,
 )
-from latent_trainer.settings import DEFAULT_MLFLOW_URI, LOGGING_FORMAT, SEED
+from latent_trainer.models.ablations import ABLATIONS, ablation_name, prepare_ablation
+from latent_trainer.settings import DEFAULT_MLFLOW_URI, LOGGING_FORMAT, OUTPUT_DIR, SEED
 from latent_trainer.tracking.mlflow_utils import log_best_trial, setup_mlflow
 
 logger = logging.getLogger(__name__)
@@ -142,7 +144,10 @@ logger = logging.getLogger(__name__)
     "--final",
     is_flag=True,
     default=False,
-    help="event_guided_vae: train the confirmed config with several seeds.",
+    help=(
+        "Train with several seeds and pick the served model. event_guided_vae: "
+        "the confirmed config; guided_vae: the config of --source_run."
+    ),
 )
 @click.option(
     "--max_epochs",
@@ -178,7 +183,7 @@ logger = logging.getLogger(__name__)
     "--final_seeds",
     type=int,
     default=None,
-    help="event_guided_vae: seeds of the final stage.",
+    help="Seeds of the final stage (both pipelines).",
 )
 @click.option(
     "--resume",
@@ -202,12 +207,22 @@ logger = logging.getLogger(__name__)
     help="event_guided_vae: compile the model with torch.compile (needs Triton).",
 )
 @click.option(
+    "--ablation",
+    type=click.Choice(sorted(ABLATIONS)),
+    default=None,
+    help=(
+        "event_guided_vae: train one ablation row with the final stage, on the "
+        "confirmed config of --experiment_name (the baseline), as experiment "
+        "<baseline>_<row>; --final_seeds defaults to the row's seeds."
+    ),
+)
+@click.option(
     "--max_input_dim",
     type=int,
     default=None,
     help=(
         "Truncate the loaded feature tensor to its first N columns before "
-        "training ('best' mode only). Per-feature normalization is "
+        "training (guided_vae best and final). Per-feature normalization is "
         "slice-invariant, so this is equivalent to caching only those "
         "columns. Useful for sweeping over a single wide cache (e.g. the "
         "'granular' transform's cumulative 5%-of-game bins) without "
@@ -238,6 +253,7 @@ def main(
     resume: bool,
     num_workers: int | None,
     compile_model: bool,
+    ablation: str | None,
     max_input_dim: int | None,
 ) -> None:
     """
@@ -292,8 +308,11 @@ def main(
         Event pipeline: DataLoader workers for training batches.
     compile_model : bool
         Event pipeline: compile the model with ``torch.compile``.
+    ablation : str | None
+        Event pipeline: ablation row trained with the final stage on the
+        baseline's confirmed config (``models.ablations.ABLATIONS``).
     max_input_dim : int | None
-        Keep only the first N feature columns (best mode only).
+        Keep only the first N feature columns (guided_vae best and final).
 
     Raises
     ------
@@ -321,6 +340,21 @@ def main(
             else "cached_dataset_rich_sc2egset.pt"
         )
 
+    row_config: dict = {}
+    if ablation is not None:
+        if pipeline != "event_guided_vae":
+            raise click.BadParameter("--ablation is for event_guided_vae")
+        if sweep or confirm:
+            raise click.BadParameter("--ablation runs the final stage only")
+        base = experiment_name
+        experiment_name = ablation_name(base, ablation)
+        prepare_ablation(
+            OUTPUT_DIR / "hpo" / base, OUTPUT_DIR / "hpo" / experiment_name, ablation
+        )
+        row_config = dict(ABLATIONS[ablation]["config"])
+        final_seeds = final_seeds or ABLATIONS[ablation]["seeds"]
+        final = True
+
     overrides = {
         "guided_vae_epochs": max_epochs,
         "search_max_epochs": search_max_epochs,
@@ -331,6 +365,7 @@ def main(
         "num_workers": num_workers,
         "compile_model": compile_model or None,
         "resume": resume or None,
+        **row_config,
     }
     config = ExperimentConfig(
         **{key: value for key, value in overrides.items() if value is not None},
@@ -356,9 +391,12 @@ def main(
 
     match pipeline:
         case "guided_vae":
-            if confirm or final:
-                raise click.BadParameter("--confirm/--final are for event_guided_vae")
-            _train_guided_vae(config=config)
+            if confirm:
+                raise click.BadParameter("--confirm is for event_guided_vae")
+            if final:
+                run_guided_vae_final(config=config)
+            else:
+                _train_guided_vae(config=config)
         case "event_guided_vae":
             _train_event_guided_vae(config=config, confirm=confirm, final=final)
         case _:

@@ -58,8 +58,9 @@ def path_optimal_transport(
         # This avoids log(0) in sinkhorn_log that arises from zeros in a padded b.
         dists_opp = np.linalg.norm(Z_loss - opponent_z, axis=1)
         k = min(k_opponents, len(Z_win))
-        top_k_idx = np.argpartition(dists_opp, k)[:k]
-        Z_win = Z_win[top_k_idx]
+        # With k at the bank size every winner is kept (argpartition needs k < n):
+        if k < len(Z_win):
+            Z_win = Z_win[np.argpartition(dists_opp, k)[:k]]
     b = ot.unif(len(Z_win))
     a = np.array([1.0])
 

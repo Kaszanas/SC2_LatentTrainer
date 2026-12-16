@@ -655,7 +655,7 @@ def render_all_cross(cdc: CrossDatasetComparison, *, output_dir: Path) -> list[P
             paths.append(p)
             print(f"    {label}: {p.name}")
         except Exception as exc:
-            print(f"    WARNING: {label} failed — {exc}")
+            print(f"    WARNING: {label} failed - {exc}")
 
     tex_path = output_dir / "cross_comparison_table.tex"
     try:
@@ -663,6 +663,6 @@ def render_all_cross(cdc: CrossDatasetComparison, *, output_dir: Path) -> list[P
         paths.append(tex_path)
         print(f"    LaTeX table: {tex_path.name}")
     except Exception as exc:
-        print(f"    WARNING: LaTeX table failed — {exc}")
+        print(f"    WARNING: LaTeX table failed - {exc}")
 
     return paths

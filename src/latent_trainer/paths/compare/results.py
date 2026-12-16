@@ -76,6 +76,38 @@ DEFAULT_METHOD_SPECS: tuple[MethodSpec, ...] = (
             "convergence_threshold": 0.95,
         },
     ),
+    MethodSpec(
+        name="coordinate_ascent",
+        display_name="Coordinate ascent",
+        strategy="coordinate_ascent",
+        params={
+            "step": 0.1,
+            "max_steps": 100,
+            "max_dims": 4,
+            "density_weight": 0.3,
+            "kde_bandwidth": 0.5,
+            "convergence_threshold": 0.95,
+        },
+    ),
+)
+
+# Base strategies a staircase can follow (same endpoint, one dim at a time):
+STAIRCASE_BASES = (
+    ("linear_centroid", "centroid"),
+    ("linear_nearest", "k-NN"),
+    ("optimal_transport", "OT"),
+    ("gradient_ascent", "GA"),
+    ("neural_flow", "flow"),
+)
+DEFAULT_METHOD_SPECS += tuple(
+    MethodSpec(
+        name=f"staircase_{base}",
+        display_name=f"Staircase ({short})",
+        strategy="staircase",
+        params={"base": base},
+        requires_flow_checkpoint=base == "neural_flow",
+    )
+    for base, short in STAIRCASE_BASES
 )
 
 
@@ -150,6 +182,9 @@ class PathRunResult:
         Mean ``||z - encode(decode(z))||`` along the path, by default NaN.
     recon_cycle_error_max : float
         Maximum ``||z - encode(decode(z))||`` along the path, by default NaN.
+    p_win_rescored_start, p_win_rescored_end : float
+        P(win) of ``encode(decode(z))`` at the path's start and end, by
+        default NaN.
     """
 
     # Identity
@@ -197,15 +232,21 @@ class PathRunResult:
 
     # New metrics:
     # Feature-space geometry (decoded to original scale before measuring)
-    path_length_feature: float = math.nan   # sum-of-L2-steps in decoded feature space
-    n_features_changed: int = 0             # sparsity: features with |Δ| > 1σ of training data
+    path_length_feature: float = math.nan  # sum-of-L2-steps in decoded feature space
+    n_features_changed: int = 0  # sparsity: features with |Δ| > 1σ of training data
 
     # On-manifold quality (path-averaged, not just endpoint)
-    kde_density_path_mean: float = math.nan  # mean log-density of win_kde along all waypoints
+    kde_density_path_mean: float = (
+        math.nan
+    )  # mean log-density of win_kde along all waypoints
 
     # Reconstruction cycle consistency: decode → encode → compare
     recon_cycle_error_mean: float = math.nan  # mean ‖z_path − encode(decode(z_path))‖
-    recon_cycle_error_max: float = math.nan   # max  ‖z_path − encode(decode(z_path))‖
+    recon_cycle_error_max: float = math.nan  # max  ‖z_path − encode(decode(z_path))‖
+
+    # P(win) of the re-encoded start and end: does the decoded advice itself win?
+    p_win_rescored_start: float = math.nan
+    p_win_rescored_end: float = math.nan
 
 
 @dataclass

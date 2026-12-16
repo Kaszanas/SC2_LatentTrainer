@@ -77,7 +77,7 @@ def nearest_winning_target(sample_z, win_latents, k=5) -> torch.Tensor:
     win_latents : torch.Tensor
         Winning latents, ``[N, D]``.
     k : int
-        Number of neighbours, by default 5.
+        Number of neighbours, by default 5; at most the number of winners.
 
     Returns
     -------
@@ -85,8 +85,9 @@ def nearest_winning_target(sample_z, win_latents, k=5) -> torch.Tensor:
         Mean of the nearest winners, ``[D]``.
     """
     dists = torch.cdist(sample_z.unsqueeze(0), win_latents.unsqueeze(0)).squeeze(0)
-    _, indices = dists.topk(k, largest=False)
-    return win_latents[indices.squeeze()].mean(dim=0)
+    _, indices = dists.topk(min(k, len(win_latents)), largest=False)
+    # indices is [1, k]; row 0 keeps a [k, D] selection even when k == 1:
+    return win_latents[indices[0]].mean(dim=0)
 
 
 def opponent_filtered_win_target(
@@ -320,6 +321,138 @@ def opponent_aware_logit(
     return logit if player_idx == 0 else -logit
 
 
+@dataclass
+class FlatPathModel:
+    """
+    The paper's flat guided VAE as a ``paths.adapter.PathModel``.
+
+    Wraps the functions above unchanged, so path charting gives the same
+    results as before the adapter existed.
+
+    Parameters
+    ----------
+    guided_vae : LitGuidedVAE
+        Trained model.
+    opponent_z : torch.Tensor
+        Opponent latent, ``[D]``.
+    player_idx : int
+        Analysed player (0 = player 1).
+    """
+
+    guided_vae: LitGuidedVAE
+    opponent_z: torch.Tensor
+    player_idx: int
+
+    @property
+    def supervised_dim(self) -> int:
+        """Return the number of supervised latent dims."""
+        return get_supervised_dim(self.guided_vae)
+
+    @property
+    def feature_names(self) -> list[str]:
+        """Return the feature names of the checkpoint's own input width."""
+        input_dim = self.guided_vae.mean.shape[-1]
+        if input_dim == len(FEATURE_NAMES):
+            return FEATURE_NAMES
+        return build_granular_feature_names(n_bins=(input_dim - 1) // 39)
+
+    @property
+    def norm_mean(self) -> torch.Tensor:
+        """Return the training feature mean."""
+        return self.guided_vae.mean
+
+    @property
+    def norm_std(self) -> torch.Tensor:
+        """Return the training feature std."""
+        return self.guided_vae.std
+
+    @property
+    def feature_scale(self) -> np.ndarray:
+        """Return the training feature std as numpy (the sparsity 1-sigma)."""
+        return self.guided_vae.std.detach().cpu().numpy()
+
+    @property
+    def rank_scale(self) -> None:
+        """Return None: the paper ranks feedback by change in raw units."""
+        return None
+
+    def score(self, z: torch.Tensor) -> torch.Tensor:
+        """
+        Return P(the analysed player wins) against the fixed opponent.
+
+        Parameters
+        ----------
+        z : torch.Tensor
+            Player latents, ``[N, D]`` or ``[N, supervised_dim]``.
+
+        Returns
+        -------
+        torch.Tensor
+            Probabilities, ``[N]``.
+        """
+        return opponent_aware_score(
+            z,
+            guided_vae=self.guided_vae,
+            opponent_z=self.opponent_z,
+            player_idx=self.player_idx,
+        )
+
+    def logit(self, z: torch.Tensor) -> torch.Tensor:
+        """
+        Return the analysed player's win logit against the fixed opponent.
+
+        Parameters
+        ----------
+        z : torch.Tensor
+            Player latents, ``[N, D]`` or ``[N, supervised_dim]``.
+
+        Returns
+        -------
+        torch.Tensor
+            Logits, ``[N]``.
+        """
+        return opponent_aware_logit(
+            z,
+            guided_vae=self.guided_vae,
+            opponent_z=self.opponent_z,
+            player_idx=self.player_idx,
+        )
+
+    def decode(self, z: torch.Tensor) -> torch.Tensor:
+        """
+        Decode latents to normalised features.
+
+        Parameters
+        ----------
+        z : torch.Tensor
+            Full latents, ``[N, D]``.
+
+        Returns
+        -------
+        torch.Tensor
+            Normalised features, ``[N, F]``.
+        """
+        return self.guided_vae.model.decode(z)
+
+    @torch.no_grad()
+    def reencode(self, z: torch.Tensor) -> torch.Tensor:
+        """
+        Encode the decoded features of each latent.
+
+        Parameters
+        ----------
+        z : torch.Tensor
+            Full latents, ``[N, D]``.
+
+        Returns
+        -------
+        torch.Tensor
+            Posterior means of ``decode(z)``, ``[N, D]``.
+        """
+        mu, _ = self.guided_vae.model.encode(self.guided_vae.model.decode(z))
+        return mu
+
+
 # Shared path-charting context
 @dataclass
 class PathContext:
@@ -346,6 +479,8 @@ class PathContext:
         Index of the losing player in that game (0 or 1).
     sample_z : torch.Tensor
         The losing player's latent, the start of the path.
+    model : FlatPathModel
+        Scoring, decoding and re-encoding for that player.
     """
 
     guided_vae: LitGuidedVAE
@@ -357,6 +492,12 @@ class PathContext:
     chosen: int
     player_idx: int
     sample_z: torch.Tensor
+    model: FlatPathModel
+
+    @property
+    def opponent_z(self) -> torch.Tensor:
+        """Return the opponent's latent in the analysed game, ``[D]``."""
+        return self.model.opponent_z
 
 
 def compute_win_latents(
@@ -456,6 +597,7 @@ def build_path_context(
     """
     player_idx = int(labels[chosen])
     sample_z = latents_p0[chosen] if player_idx == 0 else latents_p1[chosen]
+    opponent_z = latents_p1[chosen] if player_idx == 0 else latents_p0[chosen]
     return PathContext(
         guided_vae=guided_vae,
         X=X,
@@ -466,6 +608,9 @@ def build_path_context(
         chosen=chosen,
         player_idx=player_idx,
         sample_z=sample_z,
+        model=FlatPathModel(
+            guided_vae=guided_vae, opponent_z=opponent_z, player_idx=player_idx
+        ),
     )
 
 

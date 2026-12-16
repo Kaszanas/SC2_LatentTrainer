@@ -1,6 +1,7 @@
 site_name: 'My Project Documentation'
 nav:
   - Home: 'index.md'
+  - Reproducing the results: 'reproduce.md'
   - Code Reference: 'reference/'
 theme:
   name: 'material'

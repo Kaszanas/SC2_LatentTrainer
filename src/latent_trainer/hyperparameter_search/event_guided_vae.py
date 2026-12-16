@@ -38,6 +38,7 @@ from ray.tune.search.optuna import OptunaSearch
 
 from latent_trainer.configs.experiment_config import ExperimentConfig
 from latent_trainer.configs.search_space import (
+    EVENT_ARCH_DEFAULTS,
     EVENT_DATA_KEYS,
     EVENT_MODEL_KEYS,
     event_params_from_flat,
@@ -431,6 +432,11 @@ def _finished_runs(config: ExperimentConfig, mode: str, runs: list[dict]) -> dic
             and params.get("prov_seed") == str(run["seed"])
             and params.get("prov_cache_sha256") == config.cache_sha256
             and all(params.get(key) == str(run["params"][key]) for key in keys)
+            # Design keys absent from a run mean the default design:
+            and all(
+                params.get(key, str(default)) == str(run["params"].get(key, default))
+                for key, default in EVENT_ARCH_DEFAULTS.items()
+            )
         )
         if not same:
             continue
@@ -652,7 +658,15 @@ def run_event_final(config: ExperimentConfig) -> dict:
     best_path = stage_dir(config) / "best_config.json"
     if not best_path.exists():
         raise FileNotFoundError(f"{best_path} missing; run the confirm stage first")
-    params = json.loads(best_path.read_text(encoding="utf-8"))["params"]
+    best = json.loads(best_path.read_text(encoding="utf-8"))
+    if best.get("cache_sha256", config.cache_sha256) != config.cache_sha256:
+        # A frozen config trained on another cache (smoke runs on a small one):
+        logger.warning(
+            "best_config.json was searched on cache %s; training on %s",
+            best["cache_sha256"][:12],
+            config.cache_sha256[:12],
+        )
+    params = best["params"]
     params = {
         k: v for k, v in params.items() if k not in ("search_objective", "search_trial")
     }
@@ -678,6 +692,7 @@ def run_event_final(config: ExperimentConfig) -> dict:
         )
         report = {
             "params": params,
+            "cache_sha256": config.cache_sha256,
             "runs": [
                 {
                     "seed": s,

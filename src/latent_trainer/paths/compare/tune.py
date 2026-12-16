@@ -199,7 +199,7 @@ def tune_all_methods(
     best: dict[str, dict] = {}
     for spec in method_specs:
         print(
-            f"\nTuning {spec.display_name} ({n_trials} trials × {n_samples} samples)..."
+            f"\nTuning {spec.display_name} ({n_trials} trials x {n_samples} samples)..."
         )
         try:
             params, value = tune_method(
@@ -217,7 +217,7 @@ def tune_all_methods(
             print(f"  Best {metric}: {value:.4f}  params: {params}")
             best[spec.name] = params
         except Exception as exc:
-            print(f"  WARNING: {spec.name} tuning failed — {exc}")
+            print(f"  WARNING: {spec.name} tuning failed - {exc}")
     return best
 
 

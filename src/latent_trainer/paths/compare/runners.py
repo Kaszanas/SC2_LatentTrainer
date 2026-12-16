@@ -5,13 +5,14 @@ from __future__ import annotations
 import math
 import time
 import traceback
-from functools import partial
-from typing import TYPE_CHECKING
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Protocol
 
 import numpy as np
 import torch
 from sklearn.neighbors import KernelDensity
 
+from latent_trainer.paths.adapter import PathModel
 from latent_trainer.paths.compare.metrics import (
     auc_trapezoidal,
     first_crossover,
@@ -21,16 +22,12 @@ from latent_trainer.paths.compare.metrics import (
     sparsity_n_changed,
 )
 from latent_trainer.paths.compare.results import MethodSpec, PathRunResult
-from latent_trainer.paths.data import (
-    FEATURE_NAMES,
-    PathContext,
-    build_granular_feature_names,
-    get_supervised_dim,
-    nearest_winning_target,
-    opponent_aware_logit,
-    opponent_aware_score,
-)
+from latent_trainer.paths.data import nearest_winning_target
 from latent_trainer.paths.feedback import compute_feedback
+from latent_trainer.paths.strategies.coordinate import (
+    path_coordinate_ascent,
+    path_staircase,
+)
 from latent_trainer.paths.strategies.gradient_ascent import path_gradient_ascent
 from latent_trainer.paths.strategies.linear import path_linear
 from latent_trainer.paths.strategies.neural_flow import path_neural_flow
@@ -40,12 +37,48 @@ if TYPE_CHECKING:
     from latent_trainer.paths.flow import LitOTFlowMatching
 
 _KNN_K = 5
+# Strategies whose paths keep their own number of points (corners):
+AXIS_STRATEGIES = ("coordinate_ascent", "staircase")
+
+
+class RunContext(Protocol):
+    """
+    One analysed player, as the runner needs it.
+
+    ``paths.data.PathContext`` (flat model) and
+    ``paths.event_data.EventRunContext`` (event model) provide it.
+    """
+
+    @property
+    def chosen(self) -> int:
+        """Return the index of the analysed game."""
+        ...
+
+    @property
+    def player_idx(self) -> int:
+        """Return the analysed (losing) player, 0 or 1."""
+        ...
+
+    @property
+    def sample_z(self) -> torch.Tensor:
+        """Return the analysed player's latent, ``[D]``."""
+        ...
+
+    @property
+    def opponent_z(self) -> torch.Tensor:
+        """Return the opponent's latent, ``[D]``."""
+        ...
+
+    @property
+    def model(self) -> PathModel:
+        """Return scoring, decoding and re-encoding for the analysed player."""
+        ...
 
 
 def run_method(
     *,
     spec: MethodSpec,
-    ctx: PathContext,
+    ctx: RunContext,
     n_steps: int,
     top_k: int,
     flow_model: "LitOTFlowMatching | None",
@@ -53,6 +86,7 @@ def run_method(
     loss_latents: torch.Tensor,
     all_latents: torch.Tensor,
     win_kde: KernelDensity,
+    earlier: Mapping[str, np.ndarray] | None = None,
 ) -> PathRunResult:
     """
     Execute one path-charting method for one sample and collect all metrics.
@@ -64,7 +98,7 @@ def run_method(
     ----------
     spec : MethodSpec
         Method to run.
-    ctx : PathContext
+    ctx : RunContext
         Context of the analysed game.
     n_steps : int
         Waypoints per path.
@@ -81,6 +115,9 @@ def run_method(
         the winner latents).
     win_kde : KernelDensity
         KDE fitted to the winner latents.
+    earlier : Mapping[str, np.ndarray] | None
+        Paths already charted for this player, by method name; a staircase
+        reads its base's endpoint here, by default None.
 
     Returns
     -------
@@ -98,6 +135,7 @@ def run_method(
             loss_latents=loss_latents,
             all_latents=all_latents,
             win_kde=win_kde,
+            earlier=earlier,
         )
     except Exception:
         tb = traceback.format_exc()
@@ -136,7 +174,7 @@ def run_method(
 def _run_method_inner(
     *,
     spec: MethodSpec,
-    ctx: PathContext,
+    ctx: RunContext,
     n_steps: int,
     top_k: int,
     flow_model: "LitOTFlowMatching | None",
@@ -144,6 +182,7 @@ def _run_method_inner(
     loss_latents: torch.Tensor,
     all_latents: torch.Tensor,
     win_kde: KernelDensity,
+    earlier: Mapping[str, np.ndarray] | None = None,
 ) -> PathRunResult:
     """
     Run one method for one game and compute all metrics, raising on failure.
@@ -152,7 +191,7 @@ def _run_method_inner(
     ----------
     spec : MethodSpec
         Method to run.
-    ctx : PathContext
+    ctx : RunContext
         Context of the analysed game.
     n_steps : int
         Waypoints per path.
@@ -169,6 +208,9 @@ def _run_method_inner(
         the winner latents).
     win_kde : KernelDensity
         KDE fitted to the winner latents.
+    earlier : Mapping[str, np.ndarray] | None
+        Paths already charted for this player, by method name; a staircase
+        reads its base's endpoint here, by default None.
 
     Returns
     -------
@@ -182,23 +224,10 @@ def _run_method_inner(
     ValueError
         If the strategy is unknown.
     """
-    opponent_z = (
-        ctx.latents_p1[ctx.chosen]
-        if ctx.player_idx == 0
-        else ctx.latents_p0[ctx.chosen]
-    )
-    score_fn = partial(
-        opponent_aware_score,
-        guided_vae=ctx.guided_vae,
-        opponent_z=opponent_z,
-        player_idx=ctx.player_idx,
-    )
-    logit_fn = partial(
-        opponent_aware_logit,
-        guided_vae=ctx.guided_vae,
-        opponent_z=opponent_z,
-        player_idx=ctx.player_idx,
-    )
+    opponent_z = ctx.opponent_z
+    model = ctx.model
+    score_fn = model.score
+    logit_fn = model.logit
 
     device = ctx.sample_z.device
     z_start_np = ctx.sample_z.detach().cpu().numpy()
@@ -206,14 +235,15 @@ def _run_method_inner(
 
     # Partition latent space: strategies operate only on supervised dims;
     # free dims are pinned to the starting value and reattached after.
-    sup_dim = get_supervised_dim(ctx.guided_vae)
+    sup_dim = model.supervised_dim
     z_free = z_start_np[sup_dim:]
 
     t0 = time.perf_counter()
 
     match spec.strategy:
         case "linear":
-            k_opp = int(spec.params.get("k_opponents", 50))
+            # A small reference bank has fewer opponents than asked for:
+            k_opp = min(int(spec.params.get("k_opponents", 50)), len(loss_latents))
             # Opponent filtering in supervised subspace — free dims carry style/race
             # noise that is irrelevant to outcome-driven similarity matching.
             opp_dists = torch.cdist(
@@ -252,6 +282,8 @@ def _run_method_inner(
                 kde_bandwidth=float(p.get("kde_bandwidth", 0.5)),
                 n_waypoints=n_steps,
                 convergence_threshold=float(p.get("convergence_threshold", 0.95)),
+                check_every=int(p.get("check_every", 50)),
+                verbose=bool(p.get("verbose", True)),
             )
 
         case "optimal_transport":
@@ -287,6 +319,35 @@ def _run_method_inner(
                     n_waypoints=n_steps,
                 )
 
+        case "coordinate_ascent":
+            p = spec.params
+            path_z_np = path_coordinate_ascent(
+                z_start=z_start_np[:sup_dim],
+                logit_fn=logit_fn,
+                score_fn=score_fn,
+                Z_ref=win_np[:, :sup_dim],
+                step=float(p.get("step", 0.1)),
+                max_steps=int(p.get("max_steps", 100)),
+                max_dims=int(p.get("max_dims", 4)),
+                density_weight=float(p.get("density_weight", 0.3)),
+                kde_bandwidth=float(p.get("kde_bandwidth", 0.5)),
+                convergence_threshold=float(p.get("convergence_threshold", 0.95)),
+                max_points=n_steps,
+                device=device,
+            )
+
+        case "staircase":
+            base = str(spec.params["base"])
+            if earlier is None or base not in earlier:
+                raise ValueError(f"{spec.name} needs {base} charted first")
+            path_z_np = path_staircase(
+                z_start=z_start_np[:sup_dim],
+                z_end=earlier[base][-1, :sup_dim],
+                score_fn=score_fn,
+                # Fits the run's number of points: (n - 1) / dims steps each.
+                steps_per_dim=max(1, (n_steps - 1) // sup_dim),
+            )
+
         case _:
             raise ValueError(f"Unknown strategy: {spec.strategy!r}")
 
@@ -298,8 +359,12 @@ def _run_method_inner(
         [path_z_np, np.tile(z_free, (len(path_z_np), 1))], axis=1
     )
 
-    # Ensure path has the expected number of waypoints
-    path_z_np = _ensure_waypoints(path_z_np, n_steps)
+    # Axis paths keep their own corners; the others get n_steps points:
+    if spec.strategy not in AXIS_STRATEGIES:
+        path_z_np = _ensure_waypoints(path_z_np, n_steps)
+    elif len(path_z_np) == 1:
+        # Already at the target: a two-point stay, as padded paths are.
+        path_z_np = np.repeat(path_z_np, 2, axis=0)
     alphas = np.linspace(0.0, 1.0, len(path_z_np))
 
     # P(win) curve
@@ -331,27 +396,18 @@ def _run_method_inner(
     kde_start = float(win_kde.score_samples(z_start_np[:sup_dim].reshape(1, -1))[0])
     kde_end = float(win_kde.score_samples(path_z_np[-1, :sup_dim].reshape(1, -1))[0])
 
-    # Feedback (lightweight — no PNG plots). feature_names must match the
-    # checkpoint's own input width -- self-detect rather than hardcoding the
-    # old 196-dim rich-transform names, which mismatch any granular-transform
-    # checkpoint (e.g. k18, 703 dims) and previously caused a silent
-    # IndexError in _rank_table (reported as "P(win): nan -> nan" upstream).
-    input_dim = ctx.guided_vae.mean.shape[-1]
-    feature_names = (
-        FEATURE_NAMES
-        if input_dim == len(FEATURE_NAMES)
-        else build_granular_feature_names(n_bins=(input_dim - 1) // 39)
-    )
+    # Feedback (lightweight — no PNG plots); the model names its own features.
     feedback = compute_feedback(
         path_z=path_z_np,
-        decode_fn=ctx.guided_vae.model.decode,
+        decode_fn=model.decode,
         score_fn=score_fn,
-        norm_mean=ctx.guided_vae.mean,
-        norm_std=ctx.guided_vae.std,
-        feature_names=feature_names,
+        norm_mean=model.norm_mean,
+        norm_std=model.norm_std,
+        feature_names=model.feature_names,
         top_k=top_k,
         method_name=spec.name,
         device=device,
+        rank_scale=model.rank_scale,
     )
     top_k_raw = tuple(r["feature"] for r in feedback["raw"])
     top_k_mv = tuple(r["feature"] for r in feedback["minimum_viable"])
@@ -363,36 +419,31 @@ def _run_method_inner(
     feat_path_len = path_length(x_orig)
 
     # Sparsity: count features where |Δ| > 1σ of training data.
-    norm_std_np = ctx.guided_vae.std
-    if isinstance(norm_std_np, torch.Tensor):
-        norm_std_np = norm_std_np.cpu().numpy()
-    else:
-        norm_std_np = np.asarray(norm_std_np)
-    n_changed = sparsity_n_changed(raw_delta, norm_std_np)
+    n_changed = sparsity_n_changed(raw_delta, model.feature_scale)
 
     # Path-averaged KDE log-density — all waypoints, not just the endpoint.
     kde_path_scores = win_kde.score_samples(path_z_np[:, :sup_dim])
     kde_path_mean_val = float(kde_path_scores.mean())
 
-    # Reconstruction cycle consistency: decode(z) → encode → compare with z.
+    # Reconstruction cycle consistency: decode(z) → encode → compare with z;
+    # the re-encoded latents are also scored (does the decoded advice itself
+    # raise P(win)?).
     try:
         with torch.no_grad():
-            x_hat_norm = ctx.guided_vae.model.decode(
-                path_tensor
-            )  # (n_steps, F) normalized
-            z_reenc, _ = ctx.guided_vae.model.encode(
-                x_hat_norm
-            )  # (n_steps, latent_dim)
+            z_reenc = model.reencode(path_tensor)  # (n_steps, latent_dim)
             cycle_errs = (
                 torch.norm(path_tensor[:, :sup_dim] - z_reenc[:, :sup_dim], dim=1)
                 .cpu()
                 .numpy()
             )
+            p_rescored = score_fn(z_reenc).cpu().numpy()
         recon_cycle_mean_val = float(cycle_errs.mean())
         recon_cycle_max_val = float(cycle_errs.max())
+        p_rescored_start, p_rescored_end = float(p_rescored[0]), float(p_rescored[-1])
     except Exception:
         recon_cycle_mean_val = math.nan
         recon_cycle_max_val = math.nan
+        p_rescored_start = p_rescored_end = math.nan
 
     return PathRunResult(
         sample_idx=ctx.chosen,
@@ -427,6 +478,8 @@ def _run_method_inner(
         kde_density_path_mean=kde_path_mean_val,
         recon_cycle_error_mean=recon_cycle_mean_val,
         recon_cycle_error_max=recon_cycle_max_val,
+        p_win_rescored_start=p_rescored_start,
+        p_win_rescored_end=p_rescored_end,
     )
 
 

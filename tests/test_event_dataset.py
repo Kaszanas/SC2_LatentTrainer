@@ -103,44 +103,13 @@ def test_fixed_crop_excludes_replays_that_end_before_it():
     assert int(dataset[0]["label"]) == 1
 
 
-def test_random_crop_is_reproducible_and_within_bounds():
-    """Random cutoffs lie in [min_crop_s, horizon] and follow torch's seed."""
-    split = _split([_sample(_player(100), _player(100))])
-    dataset = EventSequenceDataset(
-        split, drop_tail_frac=0.0, crop="random", min_crop_s=60.0
-    )
-    horizon = int(dataset.horizon_loops[0])
-
-    def draws() -> list[int]:
-        torch.manual_seed(0)
-        return [int(dataset[0]["crop_loop"]) for _ in range(50)]
-
-    first = draws()
-    assert first == draws()
-    assert len(set(first)) > 1
-    assert all(60.0 * GAME_LOOPS_PER_SECOND <= c <= horizon for c in first)
-    torch.manual_seed(1)
-    item = dataset[0]
-    for player in item["players"]:
-        assert int(player["stat_loops"].max()) <= int(item["crop_loop"])
-
-
-def test_random_crop_serves_games_shorter_than_min_crop_whole():
-    """A game shorter than min_crop_s is not cropped."""
-    split = _split([_sample(_player(10), _player(10))])
-    dataset = EventSequenceDataset(
-        split, drop_tail_frac=0.0, crop="random", min_crop_s=600.0
-    )
-    assert int(dataset[0]["crop_loop"]) == int(dataset.horizon_loops[0])
-
-
 @pytest.mark.parametrize(
     "kwargs",
     [
         {"crop": "later"},
         {"crop": 0},
         {"crop": True},
-        {"min_crop_s": -1.0},
+        {"crop": "random"},
         {"slice_ticks": 0},
         {"drop_tail_frac": 1.0},
     ],

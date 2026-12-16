@@ -32,6 +32,7 @@ def compute_feedback(
     top_k: int = 10,
     method_name: str = "",
     device: torch.device | None = None,
+    rank_scale: np.ndarray | None = None,
 ) -> dict:
     """
     Compute three-signal feedback along a latent-space path.
@@ -57,6 +58,11 @@ def compute_feedback(
         Label of the path method, e.g. ``"OT"``, by default "".
     device : torch.device | None
         Device the path is moved to before decoding, by default None.
+    rank_scale : np.ndarray | None
+        Per-feature training SD in original units, ``[F]``. When given, the
+        tables rank features by ``|delta| / rank_scale`` (so channels of
+        different units compare) and rows gain ``delta_sd``; None ranks by
+        ``|delta|`` in original units (the paper), by default None.
 
     Returns
     -------
@@ -109,21 +115,29 @@ def compute_feedback(
     else:
         weighted_delta = raw_delta.copy()
 
-    # Build ranked feedback tables:
+    # Build ranked feedback tables (raw units, or training SDs if a scale is given):
+    scale = None if rank_scale is None else np.asarray(rank_scale).reshape(-1)
+
     def _rank_table(delta: np.ndarray, label: str):
-        ranked = np.argsort(np.abs(delta))[::-1]
+        size = np.abs(delta) if scale is None else np.abs(delta) / scale
+        # Only features that changed are ranked: ties at zero would fill the
+        # table in arbitrary order (a path that barely moves has no feedback).
+        size = np.where(np.isfinite(size), size, 0.0)
+        ranked = np.argsort(size)[::-1]
+        ranked = ranked[size[ranked] > 0]
         rows = []
         for i in ranked[:top_k]:
-            rows.append(
-                {
-                    "priority": int(np.where(ranked == i)[0][0]) + 1,
-                    "feature": feature_names[i],
-                    "current": float(x_start[i]),
-                    "target": float(x_start[i] + delta[i]),
-                    "delta": float(delta[i]),
-                    "direction": "+" if delta[i] > 0 else "-",
-                }
-            )
+            row = {
+                "priority": int(np.where(ranked == i)[0][0]) + 1,
+                "feature": feature_names[i],
+                "current": float(x_start[i]),
+                "target": float(x_start[i] + delta[i]),
+                "delta": float(delta[i]),
+                "direction": "+" if delta[i] > 0 else "-",
+            }
+            if scale is not None:
+                row["delta_sd"] = float(delta[i] / scale[i])
+            rows.append(row)
         return rows, label
 
     raw_rows, raw_lbl = _rank_table(raw_delta, "Full path  (start -> end)")

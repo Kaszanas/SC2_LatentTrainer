@@ -1,24 +1,114 @@
-"""Lightning module training the event-stream guided VAE."""
+"""Lightning module training the causal event-stream guided VAE."""
 
 from __future__ import annotations
 
 import torch
 import torch.nn.functional as F
 
-from latent_trainer.models.event_guided_vae import PairHead, suEventGuidedVAE
+from latent_trainer.features.perception_action_cycle import GAME_LOOPS_PER_SECOND
+from latent_trainer.models.event_guided_vae import (
+    PairHead,
+    pair_mask,
+    suEventGuidedVAE,
+)
 from latent_trainer.models.lightning.guided_base import GuidedAdversarialModule
+
+
+def pair_rows(batch: dict) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """
+    List the (game, tick) rows both players have, with per-game weights.
+
+    Every game gets the same total weight, however long it is, and the
+    weights of a batch sum to 1.
+
+    Parameters
+    ----------
+    batch : dict
+        Output of ``collate_event_sequences``.
+
+    Returns
+    -------
+    tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+        Game index ``[N]``, tick index ``[N]`` and weight ``[N]``.
+    """
+    mask = pair_mask(batch)
+    games, ticks = mask.nonzero(as_tuple=True)
+    per_game = mask.sum(dim=1).float()
+    n_games = (per_game > 0).sum().clamp(min=1)
+    weight = 1.0 / (per_game[games] * n_games)
+    return games, ticks, weight
+
+
+def tick_weights(batch: dict) -> torch.Tensor:
+    """
+    Return the per-game weights as a ``[B, S]`` grid (zero off the pair mask).
+
+    Parameters
+    ----------
+    batch : dict
+        Output of ``collate_event_sequences``.
+
+    Returns
+    -------
+    torch.Tensor
+        Weights summing to 1 over the batch.
+    """
+    mask = pair_mask(batch).float()
+    per_game = mask.sum(dim=1, keepdim=True)
+    n_games = (per_game > 0).sum().clamp(min=1)
+    return mask / (per_game.clamp(min=1) * n_games)
+
+
+def cutoff_ticks(
+    batch: dict, cutoff_s: float | None
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    Return each game's last shared tick at a game time, and which games reach it.
+
+    Reads the per-tick outputs at one game time (e.g. to compare with a model
+    trained for that horizon); a game counts only if it lasts until then.
+    ``None`` takes every game at its last shared tick.
+
+    Parameters
+    ----------
+    batch : dict
+        Output of ``collate_event_sequences``.
+    cutoff_s : float | None
+        Cutoff in game seconds; None for the whole game.
+
+    Returns
+    -------
+    tuple[torch.Tensor, torch.Tensor]
+        Tick index ``[B]`` and inclusion mask ``[B]``.
+    """
+    mask = pair_mask(batch)
+    loops = batch["slice_loops"][:, 0]
+    positions = torch.arange(mask.shape[1], device=mask.device)
+    last = torch.where(mask, positions, -1).amax(dim=1)
+    if cutoff_s is None:
+        return last.clamp(min=0), last >= 0
+    cutoff_loop = round(cutoff_s * GAME_LOOPS_PER_SECOND)
+    before = mask & (loops <= cutoff_loop)
+    tick = torch.where(before, positions, -1).amax(dim=1)
+    games = torch.arange(mask.shape[0], device=mask.device)
+    reaches = (last >= 0) & (loops[games, last.clamp(min=0)] >= cutoff_loop)
+    return tick.clamp(min=0), reaches & (tick >= 0)
 
 
 class LitEventGuidedVAE(GuidedAdversarialModule):
     """
-    Lightning module for :class:`suEventGuidedVAE` with the guided adversarial loop.
+    Lightning module for the causal :class:`suEventGuidedVAE`.
 
-    The VAE loss is the masked MSE over every observed slice (in the model's
-    scaled channel space) plus ``beta * KL``, with ``beta`` ramping linearly
-    from 0 to ``kl_beta`` over ``kl_warmup_steps`` training batches. Both
-    heads output logits (safe under bf16 autocast) and are antisymmetric in
-    the players. Call :meth:`fit_input_transform` on the raw training stats
-    before training; the fitted scaling is saved in the checkpoint.
+    Every tick both players have is a training row: the outcome head, the
+    adversary and the reconstruction all work per tick, each game weighted
+    equally (see :func:`pair_rows`). The VAE loss is the masked MSE of each
+    tick's latent decoded at that tick and at earlier ticks, plus
+    ``forecast_weight`` times the MSE of its next-tick forecast, plus
+    ``beta * KL`` (``beta`` ramping linearly from 0 to ``kl_beta`` over
+    ``kl_warmup_steps`` training batches). Both heads output logits (safe
+    under bf16 autocast) and are antisymmetric in the players. Call
+    :meth:`fit_input_transform` on the raw training stats before training;
+    the fitted scaling is saved in the checkpoint.
 
     Parameters
     ----------
@@ -63,22 +153,33 @@ class LitEventGuidedVAE(GuidedAdversarialModule):
     kl_warmup_steps : int
         Training batches over which the KL weight ramps up; 0 disables the
         warm-up, by default 0.
+    forecast_weight : float
+        Weight of the next-tick forecast loss, by default 1.0.
+    level1_mode : str
+        Within-tick design (``suEventGuidedVAE.level1_mode``), by default
+        ``"query"``.
+    joint : bool
+        Cross-player attention at level 2 (``suEventGuidedVAE.joint``), by
+        default False.
+    adversary_on_mu : bool
+        The adversary also reads the noise-free latent ``mu``, not only
+        samples, so the free dims are cleared of outcome information where the
+        downstream analyses read them, by default False.
     data_config : dict | None
         Dataset settings to record with the model (``slice_ticks``,
-        ``drop_tail_frac``, ``min_crop_s``, ``max_events_per_slice``), by
-        default None.
+        ``drop_tail_frac``, ``max_events_per_slice``), by default None.
     objective_weights : dict[str, float] | None
         Weights of ``val_vae_loss`` and ``val_cls_loss`` in ``val_objective``,
         by default 0.5 each.
 
     Notes
     -----
-    Validation may run several dataloaders, named by :attr:`val_tags` (set by
-    the training code, e.g. ``["full", "5min", "10min", "15min"]``). Every
-    metric is logged per tag as ``val_<metric>@<tag>``; the first tag is also
-    logged under the plain names (``val_loss``, ``val_vae_loss``,
-    ``val_cls_loss``, ``val_acc``), and ``val_objective`` is the mean over all
-    tags of the weighted losses.
+    Validation runs whole games once and scores every tick, exactly as
+    training does: ``val_cls_loss`` and ``val_acc`` are means over all ticks,
+    each game weighted equally, so no game time is singled out.
+    ``val_acc_final`` is the accuracy at each game's last tick (a diagnostic).
+    ``val_objective`` is the weighted sum of ``val_vae_loss`` and
+    ``val_cls_loss`` (``objective_weights``).
     """
 
     def __init__(
@@ -103,6 +204,10 @@ class LitEventGuidedVAE(GuidedAdversarialModule):
         classification_weight: float = 10.0,
         kl_beta: float = 1.0,
         kl_warmup_steps: int = 0,
+        forecast_weight: float = 1.0,
+        level1_mode: str = "query",
+        joint: bool = False,
+        adversary_on_mu: bool = False,
         data_config: dict | None = None,
         objective_weights: dict[str, float] | None = None,
     ) -> None:
@@ -112,8 +217,8 @@ class LitEventGuidedVAE(GuidedAdversarialModule):
             "val_vae_loss": 0.5,
             "val_cls_loss": 0.5,
         }
-        self.val_tags: list[str] = ["full"]
-        self._val_sums: dict[str, dict[str, float]] = {}
+        self._val_sums: dict[str, torch.Tensor | float] = {}
+        self._row_weight: torch.Tensor | None = None
 
         self.supervised_dim = supervised_dim
         self.latent_dim = latent_dim
@@ -124,6 +229,8 @@ class LitEventGuidedVAE(GuidedAdversarialModule):
         self.classification_weight = classification_weight
         self.kl_beta = kl_beta
         self.kl_warmup_steps = kl_warmup_steps
+        self.forecast_weight = forecast_weight
+        self.adversary_on_mu = adversary_on_mu
         self.automatic_optimization = False
 
         self.model = suEventGuidedVAE(
@@ -140,6 +247,8 @@ class LitEventGuidedVAE(GuidedAdversarialModule):
             supervised_dim=supervised_dim,
             decoder_width=decoder_width,
             decoder_layers=decoder_layers,
+            level1_mode=level1_mode,
+            joint=joint,
         )
         self.adversarial_classifier = PairHead(latent_dim - supervised_dim)
         # Training batches seen, for the KL warm-up; a buffer so it is checkpointed.
@@ -195,83 +304,141 @@ class LitEventGuidedVAE(GuidedAdversarialModule):
         progress = (self.kl_step.float() / self.kl_warmup_steps).clamp(max=1.0)
         return self.kl_beta * progress
 
-    # Validation over several settings:
-    def on_validation_epoch_start(self) -> None:
-        """Reset the per-setting validation sums."""
-        self._val_sums = {}
-
-    def validation_step(self, batch: dict, batch_idx: int, dataloader_idx: int = 0):
+    def _losses(self, batch: dict) -> tuple[torch.Tensor, dict, dict]:
         """
-        Accumulate one batch's validation losses under its setting's tag.
+        Run the model and compute the per-game-weighted VAE loss.
 
         Parameters
         ----------
         batch : dict
             Output of ``collate_event_sequences``.
+
+        Returns
+        -------
+        tuple[torch.Tensor, dict, dict]
+            ``recon + forecast_weight * forecast + beta * kl``, the model's
+            outputs, and ``recon_loss``, ``forecast_loss``, ``kl`` and
+            ``kl_beta`` for logging.
+        """
+        out = self.model(batch)
+        weight = tick_weights(batch).unsqueeze(1) / 2  # [B, 1, S]; both players
+        valid = out["recon_valid"].float()  # [B, 2, S, Q]
+        error = ((out["recon"].float() - out["target"].float()) ** 2).mean(dim=-1)
+
+        def weighted_mean(
+            cells: torch.Tensor, cell_valid: torch.Tensor
+        ) -> torch.Tensor:
+            counts = cell_valid.sum(-1)
+            per_tick = (cells * cell_valid).sum(-1) / counts.clamp(min=1)
+            tick_weight = weight * (counts > 0).float()
+            return (per_tick * tick_weight).sum() / tick_weight.sum().clamp(min=1e-12)
+
+        recon_loss = weighted_mean(error[..., :-1], valid[..., :-1])
+        forecast_loss = weighted_mean(error[..., -1:], valid[..., -1:])
+        mu, logvar = out["mu"].float(), out["logvar"].float()
+        kl_cells = -0.5 * (1 + logvar - mu.pow(2) - logvar.exp()).mean(dim=-1)
+        kl = (kl_cells * weight).sum() / weight.sum().clamp(min=1e-12)
+        beta = self._current_beta()
+        if self.training:
+            self.kl_step += 1
+        loss = recon_loss + self.forecast_weight * forecast_loss + beta * kl
+        logs = {
+            "recon_loss": recon_loss,
+            "forecast_loss": forecast_loss,
+            "kl": kl,
+            "kl_beta": beta,
+        }
+        return loss, out, logs
+
+    # Validation over every tick from one pass:
+    def on_validation_epoch_start(self) -> None:
+        """Reset the validation sums."""
+        self._val_sums = {}
+
+    def validation_step(self, batch: dict, batch_idx: int, dataloader_idx: int = 0):
+        """
+        Accumulate one batch's per-tick losses, each game weighted equally.
+
+        Parameters
+        ----------
+        batch : dict
+            Output of ``collate_event_sequences`` (whole games).
         batch_idx : int
             Index of the batch.
         dataloader_idx : int
-            Index of the validation dataloader, mapped to :attr:`val_tags`, by
-            default 0.
+            Index of the validation dataloader (one is used), by default 0.
 
         Returns
         -------
         torch.Tensor
-            VAE loss plus weighted classification loss of the batch.
+            VAE loss plus the weighted classification loss.
         """
-        inputs, label = self._unpack(batch)
-        vae_loss, outcome, extra = self._vae_forward(inputs)
-        cls_loss = self._outcome_loss(outcome, label)
-        n = label.shape[0]
-        sums = self._val_sums.setdefault(
-            self.val_tags[dataloader_idx],
-            {"n": 0.0, "vae": 0.0, "cls": 0.0, "correct": 0.0, "recon": 0.0, "kl": 0.0},
+        vae_loss, out, extra = self._losses(batch)
+        label = batch["label"].float()
+        n_games = float(label.shape[0])
+
+        # Every tick, each game weighing 1 / n_games (as in training).
+        weight = tick_weights(batch)  # [B, S], sums to 1
+        tick_label = label.unsqueeze(1).expand_as(weight)
+        logit = out["logit"].float()
+        bce = F.binary_cross_entropy_with_logits(logit, tick_label, reduction="none")
+        correct = ((logit > 0).float() == tick_label).float()
+        cls_loss = (bce * weight).sum()
+
+        # The last tick of each game, as a diagnostic.
+        tick, included = cutoff_ticks(batch, None)
+        games = torch.arange(label.shape[0], device=label.device)
+        final_correct = ((logit[games, tick] > 0).float() == label).float()
+
+        sums = self._val_sums
+        whole_batch = {
+            "vae": vae_loss,
+            "recon": extra["recon_loss"],
+            "forecast": extra["forecast_loss"],
+            "kl": extra["kl"],
+            "cls": cls_loss,
+            "correct": (correct * weight).sum(),
+        }
+        # Sums stay on the device; they are read once per epoch.
+        for name, value in whole_batch.items():
+            sums[name] = sums.get(name, 0.0) + value.detach().double() * n_games
+        sums["n"] = sums.get("n", 0.0) + n_games
+        sums["final_correct"] = sums.get("final_correct", 0.0) + (
+            (final_correct * included).sum().double()
         )
-        # Sums stay on the device; they are read once per epoch, not per batch.
-        sums["n"] += n
-        sums["vae"] = sums["vae"] + vae_loss.detach().double() * n
-        sums["cls"] = sums["cls"] + cls_loss.detach().double() * n
-        sums["correct"] = sums["correct"] + (
-            self._predicts_player_1(outcome).eq(label).sum().double()
-        )
-        sums["recon"] = sums["recon"] + extra["recon_loss"].detach().double() * n
-        sums["kl"] = sums["kl"] + extra["kl"].detach().double() * n
+        sums["final_n"] = sums.get("final_n", 0.0) + included.sum().double()
         return vae_loss + cls_loss * self.classification_weight
 
     def on_validation_epoch_end(self) -> None:
-        """Log per-setting metrics, the plain metrics and ``val_objective``."""
-        objective_terms = []
-        for position, tag in enumerate(self.val_tags):
-            sums = self._val_sums.get(tag)
-            if not sums or sums["n"] == 0:
-                continue
-            n = sums["n"]
-            metrics = {
-                "val_vae_loss": float(sums["vae"]) / n,
-                "val_cls_loss": float(sums["cls"]) / n,
-                "val_acc": float(sums["correct"]) / n * 100,
-                "val_recon_loss": float(sums["recon"]) / n,
-                "val_kl": float(sums["kl"]) / n,
-            }
-            metrics["val_loss"] = (
-                metrics["val_vae_loss"]
-                + metrics["val_cls_loss"] * self.classification_weight
-            )
-            for name, value in metrics.items():
-                self.log(f"{name}@{tag}", value, sync_dist=True)
-                if position == 0:
-                    self.log(name, value, prog_bar=name != "val_kl", sync_dist=True)
-            objective_terms.append(
-                sum(w * metrics[m] for m, w in self.objective_weights.items())
-            )
-        if objective_terms:
-            objective = sum(objective_terms) / len(objective_terms)
-            self.log("val_objective", objective, prog_bar=True, sync_dist=True)
+        """Log the validation metrics and ``val_objective``."""
+        sums = self._val_sums
+        n = float(sums.get("n", 0.0))
+        if n == 0:
+            return
+        metrics = {
+            "val_vae_loss": float(sums["vae"]) / n,
+            "val_cls_loss": float(sums["cls"]) / n,
+            "val_acc": float(sums["correct"]) / n * 100,
+            "val_acc_final": float(sums["final_correct"])
+            / max(float(sums["final_n"]), 1.0)
+            * 100,
+            "val_recon_loss": float(sums["recon"]) / n,
+            "val_forecast_loss": float(sums["forecast"]) / n,
+            "val_kl": float(sums["kl"]) / n,
+        }
+        metrics["val_loss"] = (
+            metrics["val_vae_loss"]
+            + metrics["val_cls_loss"] * self.classification_weight
+        )
+        for name, value in metrics.items():
+            self.log(name, value, prog_bar=name != "val_kl", sync_dist=True)
+        objective = sum(w * metrics[m] for m, w in self.objective_weights.items())
+        self.log("val_objective", objective, prog_bar=True, sync_dist=True)
 
-    # Hooks of GuidedAdversarialModule:
+    # Hooks of GuidedAdversarialModule (rows are (game, tick) pairs):
     def _unpack(self, batch: dict) -> tuple[dict, torch.Tensor]:
         """
-        Return the batch itself and its ``[B, 1]`` float labels.
+        Return the batch with its tick rows and the ``[N, 1]`` row labels.
 
         Parameters
         ----------
@@ -281,57 +448,58 @@ class LitEventGuidedVAE(GuidedAdversarialModule):
         Returns
         -------
         tuple[dict, torch.Tensor]
-            The batch and its labels.
+            The batch (plus ``row_game``, ``row_tick``) and the labels of its
+            rows; the rows' weights are kept for :meth:`_outcome_loss`.
         """
-        return batch, self._prepare_label(batch["label"])
+        games, ticks, weight = pair_rows(batch)
+        self._row_weight = weight
+        inputs = {**batch, "row_game": games, "row_tick": ticks}
+        return inputs, self._prepare_label(batch["label"][games])
 
     def _vae_forward(self, inputs: dict) -> tuple[torch.Tensor, torch.Tensor, dict]:
         """
-        Reconstruct every observed slice and predict the outcome.
+        Run the VAE and return the outcome logit of every row.
 
         Parameters
         ----------
         inputs : dict
-            Output of ``collate_event_sequences``.
+            Output of :meth:`_unpack`.
 
         Returns
         -------
         tuple[torch.Tensor, torch.Tensor, dict]
-            ``recon + beta * kl``, the outcome logit ``[B, 1]``, and
-            ``recon_loss``, ``kl`` and ``kl_beta`` for logging.
+            VAE loss, row logits ``[N, 1]`` and logs.
         """
-        out = self.model(inputs)
-        mask = out["slice_mask"].unsqueeze(-1).float()
-        n_channels = out["recon"].shape[-1]
-        squared = (out["recon"].float() - out["target"].float()) ** 2 * mask
-        recon_loss = squared.sum() / (mask.sum() * n_channels).clamp(min=1.0)
-        mu, logvar = out["mu"].float(), out["logvar"].float()
-        kl = -0.5 * torch.mean(1 + logvar - mu.pow(2) - logvar.exp())
-        beta = self._current_beta()
-        if self.training:
-            self.kl_step += 1
-        logs = {"recon_loss": recon_loss, "kl": kl, "kl_beta": beta}
-        return recon_loss + beta * kl, out["logit"], logs
+        loss, out, logs = self._losses(inputs)
+        logit = out["logit"][inputs["row_game"], inputs["row_tick"]].unsqueeze(1)
+        return loss, logit, logs
 
     def _outcome_loss(
         self, outcome: torch.Tensor, target: torch.Tensor
     ) -> torch.Tensor:
         """
-        Return the BCE of a logit against a target.
+        Return the per-game-weighted BCE of row logits against row targets.
 
         Parameters
         ----------
         outcome : torch.Tensor
-            Logits ``[B, 1]``.
+            Logits ``[N, 1]``.
         target : torch.Tensor
-            Target probabilities ``[B, 1]``.
+            Target probabilities ``[N, 1]``.
 
         Returns
         -------
         torch.Tensor
-            Mean binary cross-entropy.
+            Weighted mean binary cross-entropy (plain mean if the rows are not
+            the current batch's).
         """
-        return F.binary_cross_entropy_with_logits(outcome.float(), target)
+        bce = F.binary_cross_entropy_with_logits(
+            outcome.float(), target, reduction="none"
+        )[:, 0]
+        weight = self._row_weight
+        if weight is None or weight.shape[0] != bce.shape[0]:
+            return bce.mean()
+        return (bce * weight).sum()
 
     def _predicts_player_1(self, outcome: torch.Tensor) -> torch.Tensor:
         """
@@ -340,7 +508,7 @@ class LitEventGuidedVAE(GuidedAdversarialModule):
         Parameters
         ----------
         outcome : torch.Tensor
-            Logits ``[B, 1]``.
+            Logits ``[N, 1]``.
 
         Returns
         -------
@@ -351,17 +519,40 @@ class LitEventGuidedVAE(GuidedAdversarialModule):
 
     def _sample_z(self, inputs: dict) -> torch.Tensor:
         """
-        Encode and sample per-player latents.
+        Encode and sample per-player latents at every row.
 
         Parameters
         ----------
         inputs : dict
-            Output of ``collate_event_sequences``.
+            Output of :meth:`_unpack`.
 
         Returns
         -------
         torch.Tensor
-            Latents ``[B, 2, latent_dim]``.
+            Latents ``[N, 2, latent_dim]``.
         """
         mu, logvar = self.model.encode(inputs)
-        return self.model.reparameterize(mu, logvar)
+        z = self.model.reparameterize(mu, logvar)
+        return z[inputs["row_game"], :, inputs["row_tick"]]
+
+    def _adversary_latents(self, inputs: dict) -> list[torch.Tensor]:
+        """
+        Return the latents the adversary reads: samples, and ``mu`` if enabled.
+
+        Parameters
+        ----------
+        inputs : dict
+            Output of :meth:`_unpack`.
+
+        Returns
+        -------
+        list[torch.Tensor]
+            One or two ``[N, 2, latent_dim]`` tensors over the same rows, so
+            each keeps the rows' per-game weights.
+        """
+        if not self.adversary_on_mu:
+            return [self._sample_z(inputs)]
+        mu, logvar = self.model.encode(inputs)
+        z = self.model.reparameterize(mu, logvar)
+        rows = (inputs["row_game"], slice(None), inputs["row_tick"])
+        return [z[rows], mu[rows]]
