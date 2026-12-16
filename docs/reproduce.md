@@ -76,6 +76,7 @@ result of the hyperparameter search, so the search is not repeated (section 7).
 | architecture | `compare_architectures` | Compare the variants and apply the selection rule fixed in advance |
 | served | `selected_probes` | Runs only if a variant replaced the baseline |
 | served | `tail_check`, `interpret_val` | Readability of the game's tail; attribution checks |
+| served | `free_probe` | Post-hoc probes: is the outcome still readable from the free dims (posterior mean vs one sample, linear vs MLP), every seed |
 | served | `flow`, `tune` | Train the flow on the served model's latents; tune every strategy on held-aside validation moments |
 | served | `strategies` | Strategies at 5 min, 10 min, 400 drawn moments, and every moment: linear (centroid, k-NN), OT, gradient ascent, flow, coordinate ascent, and a staircase of each of the first five; 60 points per path |
 | served | `parts`, `advice`, `feedback` | Causes (A), neighbours (C), pricing (B), the real-outcome advice test, the feedback report |
@@ -148,6 +149,7 @@ uv run --extra cuda python -m latent_trainer.features --transform granular --n_w
 uv run --extra cuda python -m latent_trainer --pipeline guided_vae --experiment_name flat_v1 --final --source_experiment guided_vae_granular_sweep --source_run guided_vae_k18_dim703_fixedstd --dataset_filename cached_dataset_granular.pt --max_input_dim 703
 uv run --extra cuda python -m latent_trainer.evaluation test-flat --results output/hpo/flat_v1/final_results.json
 uv run --extra cuda python -m latent_trainer.evaluation compare --results output/hpo/event_v1/final_results.json --baseline output/hpo/flat_v1/final_results.json
+uv run --extra cuda python -m latent_trainer.evaluation free-probe --results output/hpo/flat_v1/final_results.json
 ```
 
 ## 8. Smoke run

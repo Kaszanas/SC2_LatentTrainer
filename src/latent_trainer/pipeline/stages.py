@@ -512,6 +512,19 @@ def _tail_check(ctx: Context) -> list[Step]:
     return [Run(EVALUATION, ("tail-check", "--cache", str(ctx.cache)))]
 
 
+def _free_probe(ctx: Context) -> list[Step]:
+    """
+    Probe whether the outcome is still readable from the free dims.
+
+    Parameters
+    ----------
+    ctx : Context
+        Paths and settings.
+    """
+    _, results = _served(ctx)
+    return [Run(EVALUATION, ("free-probe", *results, *_io(ctx)))]
+
+
 def _interpret(split: str) -> Callable[[Context], list[Step]]:
     """
     Return the builder of the attribution checks on a split.
@@ -961,6 +974,7 @@ def all_stages(rows: tuple[str, ...] = tuple(ABLATIONS)) -> list[Stage]:
         Stage("selected_probes", "served", _selected_probes),
         Stage("tail_check", "served", _tail_check),
         Stage("interpret_val", "served", _interpret("val")),
+        Stage("free_probe", "served", _free_probe),
         Stage("flow", "served", _flow),
         Stage("tune", "served", _tune),
         Stage(

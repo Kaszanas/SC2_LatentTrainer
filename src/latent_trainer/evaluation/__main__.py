@@ -3132,6 +3132,172 @@ def staircase_order(
     click.echo(f"Done. Outputs in {out_dir}/")
 
 
+@cli.command("free-probe")
+@click.option(
+    "--results",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    required=True,
+    help="final_results.json of an event or flat guided-VAE final stage.",
+)
+@click.option(
+    "--cache",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=None,
+    help="Training cache (default: the events cache, or the flat run's own).",
+)
+@click.option(
+    "--splits",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=DATA_DIR / "splits.json",
+    show_default=True,
+)
+@click.option("--batch_size", type=int, default=32, show_default=True)
+@click.option("--max_train", type=int, default=20_000, show_default=True)
+@click.option("--n_boot", type=int, default=1000, show_default=True)
+@click.option("--random_state", type=int, default=42, show_default=True)
+@click.option("--force", is_flag=True, help="Overwrite an existing probe run.")
+def free_probe(
+    results: Path,
+    cache: Path | None,
+    splits: Path,
+    batch_size: int,
+    max_train: int,
+    n_boot: int,
+    random_state: int,
+    force: bool,
+) -> None:
+    """
+    Probe whether the outcome is still readable from the free latent dims.
+
+    Every seed's train and validation games are encoded; probes are fitted on
+    train and scored on validation, on the posterior mean and on one sample,
+    linear on every view and an MLP on the adversary's input. The event model
+    is probed at 5 min, 10 min and its last kept tick; the flat model has one
+    whole-game state per game. Validation only: the test split is not read.
+
+    Parameters
+    ----------
+    results : Path
+        ``final_results.json`` of the final stage.
+    cache : Path | None
+        Training cache; None picks the default for the model.
+    splits : Path
+        Split manifest.
+    batch_size : int
+        Event games per forward pass.
+    max_train : int
+        Training player-states per probe.
+    n_boot : int
+        Game-bootstrap replicates for the served seed's intervals.
+    random_state : int
+        Seed of the samples, subsamples and probes.
+    force : bool
+        Overwrite an existing run.
+    """
+    import numpy as np
+
+    from latent_trainer.evaluation.free_probe import (
+        EVENT_TIMES,
+        FLAT_TIME,
+        event_states,
+        flat_states,
+        probe_states,
+        summarise,
+    )
+    from latent_trainer.models.lightning.lit_guided_vae import LitGuidedVAE
+
+    start = time.time()
+    info = json.loads(results.read_text())
+    out_dir = OUTPUT_DIR / "eval" / results.parent.name / "free_probe_val"
+    if (out_dir / "summary.csv").exists() and not force:
+        raise click.ClickException(f"{out_dir} exists; use --force to redo.")
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    flat = info.get("pipeline") == "guided_vae"
+    served_seed = int(info["served"]["seed"])
+
+    # Data: the cache and manifest training used.
+    if flat:
+        cache = cache or DATA_DIR / info["dataset_filename"]
+        cache_sha = file_sha256(cache)
+        if cache_sha != info["cache_sha256"]:
+            raise click.ClickException(f"{cache} differs from the training cache")
+        splits_sha = SplitManifest.load(splits).sha256()
+        if splits_sha != info["splits_sha256"]:
+            raise click.ClickException(f"{splits} is not the training manifest")
+        data = truncate_columns(load_and_normalize(cache), info["max_input_dim"])
+    else:
+        cache = cache or DATA_DIR / "cached_dataset_events.pt"
+        bundle = load_event_cache(cache)
+        cache_sha = check_training_data(results, cache, splits, bundle)
+        splits_sha = bundle.splits_sha256
+
+    rows = []
+    for run in info["runs"]:
+        seed = int(run["seed"])
+        click.echo(f"Seed {seed}: encoding train and validation ...")
+        if flat:
+            flat_model = LitGuidedVAE.load_from_checkpoint(
+                run["checkpoint"], map_location=device
+            )
+            states = {
+                FLAT_TIME: (
+                    flat_states(flat_model, data.train_X, data.train_y),
+                    flat_states(flat_model, data.val_X, data.val_y),
+                )
+            }
+            del flat_model
+        else:
+            event_model = load_event_model(Path(run["checkpoint"]), device)
+            train_by = event_states(
+                event_model, bundle.train, device, EVENT_TIMES, batch_size=batch_size
+            )
+            val_by = event_states(
+                event_model, bundle.val, device, EVENT_TIMES, batch_size=batch_size
+            )
+            states = {name: (train_by[name], val_by[name]) for name in EVENT_TIMES}
+            del event_model
+        for name, (train, val) in states.items():
+            rng = np.random.default_rng([random_state, seed])
+            for row in probe_states(
+                train,
+                val,
+                rng,
+                random_state,
+                max_train=max_train,
+                n_boot=n_boot if seed == served_seed else 0,
+            ):
+                rows.append({"seed": seed, "time": name, **row})
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
+    per_seed = pd.DataFrame(rows)
+    summary = summarise(per_seed, served_seed)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    per_seed.to_csv(out_dir / "per_seed.csv", index=False)
+    summary.to_csv(out_dir / "summary.csv", index=False)
+    provenance = run_provenance(served_seed, splits_sha, cache_sha, cache)
+    run_info = {
+        "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "results": str(results),
+        "model": "flat" if flat else "event",
+        "cache": str(cache),
+        "cache_sha256": cache_sha,
+        "splits_sha256": splits_sha,
+        "seeds": [int(run["seed"]) for run in info["runs"]],
+        "served_seed": served_seed,
+        "max_train": max_train,
+        "n_boot": n_boot,
+        "random_state": random_state,
+        "git_commit": provenance["prov_git_commit"],
+        "git_dirty": provenance["prov_git_dirty"],
+        "seconds": round(time.time() - start, 1),
+    }
+    (out_dir / "run_info.json").write_text(json.dumps(run_info, indent=2))
+    shown = summary[summary["view"].isin(["pair", "free_pair", "free_both"])]
+    click.echo(shown.round(3).to_string(index=False))
+    click.echo(f"Done. Outputs in {out_dir}/")
+
+
 @cli.command("tail-check")
 @click.option(
     "--cache",

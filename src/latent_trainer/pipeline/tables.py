@@ -12,6 +12,7 @@ PAPER_TABLES = (
     ("AUC per minute, per architecture", "architectures_val/minute_auc.csv"),
     ("Calibration (val)", "{exp}/calibration_val/tables/calibration.csv"),
     ("Latent probes over time", "{exp}/atlas_val/tables/probe.csv"),
+    ("Free-dim probe (mean vs sample)", "{exp}/free_probe_val/summary.csv"),
     ("WPA concentration", "{exp}/wpa_val/tables/concentration.csv"),
     ("WPA jumps vs fights", "{exp}/wpa_val/tables/jumps_vs_fights.csv"),
     ("Moments (val)", "{exp}/moments_val/tables/summary.csv"),
