@@ -1,0 +1,6 @@
+{
+  "note": "Fixed a priori (paper spec PAPER_TEST_CHECKS.md, B1, 2026-12-18), before any free-dim probe output on test. Served model; each game's last kept tick ('end'); posterior means; view free_pair (own minus opponent free dims); a linear probe (standardised logistic regression, as on validation) fitted on the training games' states and scored on the test games as the AUC of 'this player won'. Hypothesis: AUC - 0.5 > 0 (the free dims still carry the outcome). One-sided, game bootstrap (1000, seed 42), Holm within this file.",
+  "hypotheses": [
+    {"method": "free_pair_linear_mean_end", "metric": "auc_minus_half", "sign": "+"}
+  ]
+}

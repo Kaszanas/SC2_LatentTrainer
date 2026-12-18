@@ -1,0 +1,10 @@
+{
+  "note": "Fixed a priori (paper spec PAPER_TEST_CHECKS.md, 2026-12-18), before any output of this metric on any split. Per path: R = log(d_lat / d_lin), the median over interior points (n=20) of the distance to the 10th nearest training state at the anchor tick, same matchup, over all model-space channels with a finite training spread at that tick, each channel scaled by that spread; d_lat on the decoded latent route, d_lin on the straight stat-space line between the same decoded endpoints. Hypothesis: median R < 0. One-sided, game bootstrap (1000), Holm within this file.",
+  "hypotheses": [
+    {"method": "linear_centroid", "metric": "realism_log_ratio", "sign": "-"},
+    {"method": "linear_nearest", "metric": "realism_log_ratio", "sign": "-"},
+    {"method": "optimal_transport", "metric": "realism_log_ratio", "sign": "-"},
+    {"method": "gradient_ascent", "metric": "realism_log_ratio", "sign": "-"},
+    {"method": "neural_flow", "metric": "realism_log_ratio", "sign": "-"}
+  ]
+}
