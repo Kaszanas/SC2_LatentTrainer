@@ -3745,9 +3745,16 @@ def free_probe(
 )
 @click.option("--n_boot", type=int, default=2000, show_default=True)
 @click.option("--boot_seed", type=int, default=42, show_default=True)
+@click.option(
+    "--workers",
+    type=int,
+    default=1,
+    show_default=True,
+    help="Processes scoring ticks at once (same result for any number).",
+)
 @click.option("--force", is_flag=True, help="Overwrite an existing table.")
 def readability_served(
-    results: Path, split: str, n_boot: int, boot_seed: int, force: bool
+    results: Path, split: str, n_boot: int, boot_seed: int, workers: int, force: bool
 ) -> None:
     """
     Score the served model over game time, with 95% intervals.
@@ -3768,6 +3775,8 @@ def readability_served(
         Bootstrap replicates.
     boot_seed : int
         Seed of the resampling.
+    workers : int
+        Processes scoring ticks at once.
     force : bool
         Overwrite an existing table.
 
@@ -3808,7 +3817,13 @@ def readability_served(
 
     click.echo(f"Seed {served}: {len(saved)} ticks, {n_boot} resamples of series ...")
     started = time.time()
-    table = served_readability(long, served, n_boot, boot_seed)
+
+    def progress(done: int, total: int) -> None:
+        if done % 10 == 0 or done == total:
+            elapsed = time.time() - started
+            click.echo(f"  {done}/{total} ticks, {elapsed:.0f} s")
+
+    table = served_readability(long, served, n_boot, boot_seed, workers, progress)
     if (
         not table["tick"]
         .reset_index(drop=True)

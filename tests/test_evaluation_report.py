@@ -178,6 +178,46 @@ def test_served_readability_matches_the_all_pool():
     assert (table["auc"] <= table["auc_high"]).all()
 
 
+def test_served_intervals_do_not_depend_on_workers():
+    """Parallel groups give the serial table, row for row."""
+    long = _long(n_games=80)
+    seen = []
+    serial = served_intervals(long, seed=1, by=["tick"], n_boot=50, boot_seed=42)
+    parallel = served_intervals(
+        long,
+        seed=1,
+        by=["tick"],
+        n_boot=50,
+        boot_seed=42,
+        workers=2,
+        progress=lambda done, total: seen.append((done, total)),
+    )
+    pd.testing.assert_frame_equal(serial, parallel)
+    assert seen[-1] == (len(serial), len(serial))
+
+
+def test_single_row_clusters_resample_the_same_rows():
+    """One row per cluster: the shortcut draws what concatenation draws."""
+    from latent_trainer.evaluation.metrics import cluster_bootstrap_many
+
+    rng = np.random.default_rng(0)
+    values = rng.normal(size=300)
+    clusters = rng.permutation(300).astype(str)
+    out = cluster_bootstrap_many(
+        {"mean": lambda idx: float(values[idx].mean())}, clusters, 200, seed=7
+    )
+    # Reference: the general path, concatenating one-row members.
+    _, codes = np.unique(clusters, return_inverse=True)
+    order = np.argsort(codes, kind="stable")
+    draws = np.random.default_rng(7)
+    boot = [
+        values[np.concatenate([order[[c]] for c in draws.integers(0, 300, 300)])].mean()
+        for _ in range(200)
+    ]
+    low, high = np.quantile(boot, [0.025, 0.975])
+    assert out["mean"][1:] == (low, high)
+
+
 def test_build_report_writes_tables_and_figures(tmp_path):
     """The whole report builds from synthetic per-tick predictions."""
     long = _long()

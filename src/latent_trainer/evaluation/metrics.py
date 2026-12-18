@@ -156,7 +156,7 @@ METRICS: dict[str, Callable[[np.ndarray, np.ndarray], float]] = {
 
 def cluster_bootstrap(
     statistic: Callable[[np.ndarray], float],
-    clusters: Sequence,
+    clusters: Sequence | np.ndarray,
     n_boot: int = 2000,
     seed: int = 0,
     alpha: float = 0.05,
@@ -189,7 +189,7 @@ def cluster_bootstrap(
 
 def cluster_bootstrap_many(
     statistics: dict[str, Callable[[np.ndarray], float]],
-    clusters: Sequence,
+    clusters: Sequence | np.ndarray,
     n_boot: int = 2000,
     seed: int = 0,
     alpha: float = 0.05,
@@ -226,9 +226,12 @@ def cluster_bootstrap_many(
     rng = np.random.default_rng(seed)
     everything = np.arange(len(codes))
     replicates = {name: np.empty(n_boot) for name in statistics}
+    # One row per cluster (e.g. amateurs, each game its own series): the
+    # resample is the drawn rows themselves, the same rows in the same order.
+    single = len(codes) == n_clusters
     for b in range(n_boot):
         drawn = rng.integers(0, n_clusters, n_clusters)
-        idx = np.concatenate([members[c] for c in drawn])
+        idx = order[drawn] if single else np.concatenate([members[c] for c in drawn])
         for name, statistic in statistics.items():
             replicates[name][b] = statistic(idx)
 
@@ -247,7 +250,7 @@ def cluster_bootstrap_many(
 def summarise(
     labels: np.ndarray,
     logits: np.ndarray,
-    clusters: Sequence,
+    clusters: Sequence | np.ndarray,
     n_boot: int = 2000,
     seed: int = 0,
 ) -> dict[str, dict[str, float]]:

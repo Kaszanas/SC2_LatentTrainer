@@ -11,6 +11,10 @@ are always resampled together.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from concurrent.futures import ProcessPoolExecutor, as_completed
+
+import numpy as np
 import pandas as pd
 
 from latent_trainer.evaluation.metrics import METRICS, summarise
@@ -97,15 +101,61 @@ def across_seeds(seed_table: pd.DataFrame, by: list[str]) -> pd.DataFrame:
     return out.reset_index()
 
 
+def _interval_row(
+    labels: dict,
+    y: np.ndarray,
+    logits: np.ndarray,
+    series: np.ndarray,
+    n_boot: int,
+    boot_seed: int,
+) -> dict:
+    """
+    One group's metrics with their series-clustered intervals.
+
+    Parameters
+    ----------
+    labels : dict
+        The group's key columns.
+    y : np.ndarray
+        Labels.
+    logits : np.ndarray
+        Logits.
+    series : np.ndarray
+        Series id per row (the resampled cluster).
+    n_boot : int
+        Bootstrap replicates.
+    boot_seed : int
+        Seed of the resampling.
+
+    Returns
+    -------
+    dict
+        ``labels``, ``n`` and ``<metric>``, ``<metric>_low``, ``<metric>_high``.
+    """
+    summary = summarise(y, logits, series, n_boot=n_boot, seed=boot_seed)
+    row = dict(labels)
+    row["n"] = summary.pop("n")["value"]
+    for name, values in summary.items():
+        row[name] = values["value"]
+        row[f"{name}_low"] = values["low"]
+        row[f"{name}_high"] = values["high"]
+    return row
+
+
 def served_intervals(
     long: pd.DataFrame,
     seed: int,
     by: list[str],
     n_boot: int = 2000,
     boot_seed: int = 0,
+    workers: int = 1,
+    progress: Callable[[int, int], None] | None = None,
 ) -> pd.DataFrame:
     """
     Series-clustered 95% intervals of one model's metrics per group.
+
+    Every group is resampled with the same seed, so the result does not
+    depend on ``workers``.
 
     Parameters
     ----------
@@ -119,6 +169,10 @@ def served_intervals(
         Bootstrap replicates, by default 2000.
     boot_seed : int
         Seed of the resampling, by default 0 (the report's tables).
+    workers : int
+        Processes scoring groups at once, by default 1 (in this process).
+    progress : Callable[[int, int], None] | None
+        Called with (groups done, groups) after each group.
 
     Returns
     -------
@@ -126,24 +180,35 @@ def served_intervals(
         One row per group: ``n`` and ``<metric>``, ``<metric>_low``,
         ``<metric>_high``.
     """
-    rows = []
     model = long[long["seed"] == seed]
+    jobs = []
     for keys, group in model.groupby(by, observed=True, sort=True):
         keys = keys if isinstance(keys, tuple) else (keys,)
-        summary = summarise(
-            group["label"].to_numpy(),
-            group["logit"].to_numpy(),
-            group["series"].to_numpy(),
-            n_boot=n_boot,
-            seed=boot_seed,
+        jobs.append(
+            (
+                dict(zip(by, keys, strict=True)),
+                group["label"].to_numpy(),
+                group["logit"].to_numpy(),
+                group["series"].to_numpy(),
+                n_boot,
+                boot_seed,
+            )
         )
-        row: dict = dict(zip(by, keys, strict=True))
-        row["n"] = summary.pop("n")["value"]
-        for name, values in summary.items():
-            row[name] = values["value"]
-            row[f"{name}_low"] = values["low"]
-            row[f"{name}_high"] = values["high"]
-        rows.append(row)
+    rows: list[dict] = [{} for _ in jobs]
+    if workers <= 1:
+        for i, job in enumerate(jobs):
+            rows[i] = _interval_row(*job)
+            if progress is not None:
+                progress(i + 1, len(jobs))
+    else:
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            futures = {
+                pool.submit(_interval_row, *job): i for i, job in enumerate(jobs)
+            }
+            for done, future in enumerate(as_completed(futures), start=1):
+                rows[futures[future]] = future.result()
+                if progress is not None:
+                    progress(done, len(jobs))
     return pd.DataFrame(rows)
 
 
@@ -190,7 +255,12 @@ def readability(long: pd.DataFrame, cohort_min: float) -> pd.DataFrame:
 
 
 def served_readability(
-    long: pd.DataFrame, seed: int, n_boot: int = 2000, boot_seed: int = 42
+    long: pd.DataFrame,
+    seed: int,
+    n_boot: int = 2000,
+    boot_seed: int = 42,
+    workers: int = 1,
+    progress: Callable[[int, int], None] | None = None,
 ) -> pd.DataFrame:
     """
     Score one model at every tick, with series-clustered intervals.
@@ -210,6 +280,10 @@ def served_readability(
         Bootstrap replicates, by default 2000.
     boot_seed : int
         Seed of the resampling, by default 42.
+    workers : int
+        Processes scoring ticks at once, by default 1.
+    progress : Callable[[int, int], None] | None
+        Called with (ticks done, ticks) after each tick.
 
     Returns
     -------
@@ -219,7 +293,9 @@ def served_readability(
     model = long[long["seed"] == seed]
     games = model.groupby("tick")["replay_id"].nunique()
     kept = model[model["tick"].isin(games.index[games >= MIN_GAMES_PER_TICK])]
-    table = served_intervals(kept, seed, ["tick"], n_boot, boot_seed)
+    table = served_intervals(
+        kept, seed, ["tick"], n_boot, boot_seed, workers=workers, progress=progress
+    )
     minutes = long.groupby("tick")["t_s"].first() / 60.0
     table.insert(0, "pool", "all")
     table.insert(2, "minute", table["tick"].map(minutes))
