@@ -16,6 +16,9 @@ FROZEN_CONFIG = Path(__file__).parent / "frozen" / "event_v1_best_config.json"
 # Chosen from validation and committed before the held-out run:
 HYPOTHESES = Path(__file__).parent / "frozen" / "path_geometry_hypotheses.json"
 STAIRCASE_HYPOTHESES = HYPOTHESES.with_name("staircase_order_hypotheses.json")
+# Fixed a priori from the paper spec, before any output of these metrics:
+REALISM_HYPOTHESES = HYPOTHESES.with_name("realism_hypotheses.json")
+FREE_PROBE_HYPOTHESES = HYPOTHESES.with_name("free_probe_hypotheses.json")
 AMATEUR_SOURCE = "H:/sc2ggset/sc2ggset_merged.json"
 AMATEUR_SHARDS = "cached_dataset_events_sc2ggset_merged_n100000_s42_part*.pt"
 BASELINE_ROW = "A1"
@@ -525,6 +528,28 @@ def _free_probe(ctx: Context) -> list[Step]:
     return [Run(EVALUATION, ("free-probe", *results, *_io(ctx)))]
 
 
+def _test_free_probe(ctx: Context) -> list[Step]:
+    """
+    Test the frozen free-dim probe hypothesis on the test games.
+
+    Parameters
+    ----------
+    ctx : Context
+        Paths and settings.
+
+    Raises
+    ------
+    Pending
+        If the frozen hypotheses are missing.
+    """
+    _, results = _served(ctx)
+    if not FREE_PROBE_HYPOTHESES.exists():
+        raise Pending(f"{FREE_PROBE_HYPOTHESES} (freeze before the test run)")
+    args = ("free-probe", *results, *_io(ctx), "--split", "test")
+    args += ("--hypotheses", str(FREE_PROBE_HYPOTHESES))
+    return [Run(EVALUATION, args)]
+
+
 def _interpret(split: str) -> Callable[[Context], list[Step]]:
     """
     Return the builder of the attribution checks on a split.
@@ -858,6 +883,34 @@ def _path_geometry(split: str, tag: str) -> Callable[[Context], list[Step]]:
     return build
 
 
+def _path_realism(split: str, tag: str) -> Callable[[Context], list[Step]]:
+    """
+    Return the builder of the realism check of a split's moment paths.
+
+    On validation it is descriptive; on a held-out split it tests the frozen
+    realism hypotheses.
+
+    Parameters
+    ----------
+    split : str
+        ``val``, ``test`` or ``ood``.
+    tag : str
+        Moment set of the strategy run: ``all`` or ``d<N>``.
+    """
+
+    def build(ctx: Context) -> list[Step]:
+        _, results = _served(ctx)
+        args = ("path-realism", *results, *_io(ctx), "--split", split)
+        args += ("--run", f"moments_end_{tag}")
+        if split != "val":
+            if not REALISM_HYPOTHESES.exists():
+                raise Pending(f"{REALISM_HYPOTHESES} (freeze before the held-out run)")
+            args += ("--hypotheses", str(REALISM_HYPOTHESES))
+        return [Run(PATHS, args)]
+
+    return build
+
+
 def _held_out_predictions(split: str) -> Callable[[Context], list[Step]]:
     """
     Return the builder of a held-out split's first steps.
@@ -953,9 +1006,11 @@ def _held_out(split: str, tag: str) -> list[Stage]:
         Stage(f"{split}_feedback", group, _feedback(split, tag)),
         Stage(f"{split}_path_geometry", group, _path_geometry(split, tag)),
         Stage(f"{split}_staircase_order", group, _staircase_order(split, tag)),
+        Stage(f"{split}_path_realism", group, _path_realism(split, tag)),
     ]
     if split == "test":
         stages.insert(1, Stage("test_interpret", group, _interpret("test")))
+        stages.append(Stage("test_free_probe", group, _test_free_probe))
     return stages
 
 
@@ -998,6 +1053,7 @@ def all_stages(rows: tuple[str, ...] = tuple(ABLATIONS)) -> list[Stage]:
         Stage("advice", "served", _advice("val", "all", ("controllable", "all"))),
         Stage("staircase_order", "served", _staircase_order("val", "all")),
         Stage("free_swap", "served", _free_swap),
+        Stage("path_realism", "served", _path_realism("val", "all")),
         Stage("feedback", "served", _feedback("val", "all")),
     ]
     for rank in range(1, OTHER_SEEDS + 1):

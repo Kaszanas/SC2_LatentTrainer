@@ -175,6 +175,37 @@ def fit_probe(
     return probe.predict_proba(x_val)[:, 1]
 
 
+def game_boot(
+    won: np.ndarray, score: np.ndarray, rng: np.random.Generator, n_boot: int
+) -> np.ndarray:
+    """
+    AUCs of game resamples (both players of a game drawn together).
+
+    Parameters
+    ----------
+    won : np.ndarray
+        ``[2G]`` labels in :func:`player_view`'s row order.
+    score : np.ndarray
+        ``[2G]`` probe scores.
+    rng : np.random.Generator
+        Source of the resamples.
+    n_boot : int
+        Replicates.
+
+    Returns
+    -------
+    np.ndarray
+        ``[n_boot]`` AUCs.
+    """
+    n_games = len(won) // 2
+    values = []
+    for _ in range(n_boot):
+        games = rng.integers(0, n_games, n_games)
+        rows = np.concatenate([games, games + n_games])
+        values.append(roc_auc_score(won[rows], score[rows]))
+    return np.array(values)
+
+
 def game_interval(
     won: np.ndarray, score: np.ndarray, rng: np.random.Generator, n_boot: int
 ) -> tuple[float, float]:
@@ -197,13 +228,7 @@ def game_interval(
     tuple[float, float]
         2.5% and 97.5% quantiles.
     """
-    n_games = len(won) // 2
-    values = []
-    for _ in range(n_boot):
-        games = rng.integers(0, n_games, n_games)
-        rows = np.concatenate([games, games + n_games])
-        values.append(roc_auc_score(won[rows], score[rows]))
-    low, high = np.quantile(values, [0.025, 0.975])
+    low, high = np.quantile(game_boot(won, score, rng, n_boot), [0.025, 0.975])
     return float(low), float(high)
 
 
@@ -214,6 +239,7 @@ def probe_states(
     seed: int,
     max_train: int = 20_000,
     n_boot: int = 0,
+    boots: dict[tuple[str, str, str], np.ndarray] | None = None,
 ) -> list[dict]:
     """
     Probe every view on the mean and on one sample of the latents.
@@ -232,6 +258,9 @@ def probe_states(
         Training player-states per probe, by default 20000.
     n_boot : int
         Bootstrap replicates for the intervals; 0 skips them.
+    boots : dict | None
+        Filled with the bootstrap AUCs per ``(latent, view, probe)`` when
+        given (and ``n_boot`` > 0).
 
     Returns
     -------
@@ -254,9 +283,12 @@ def probe_states(
             x_train, y_train = player_view(fit_on, name)
             x_val, y_val = player_view(score_on, name)
             score = fit_probe(x_train[keep], y_train[keep], x_val, kind, seed)
-            low, high = (
-                game_interval(y_val, score, rng, n_boot) if n_boot else (np.nan, np.nan)
-            )
+            low, high = np.nan, np.nan
+            if n_boot:
+                boot = game_boot(y_val, score, rng, n_boot)
+                low, high = (float(q) for q in np.quantile(boot, [0.025, 0.975]))
+                if boots is not None:
+                    boots[(latent, name, kind)] = boot
             rows.append(
                 {
                     "latent": latent,
@@ -421,3 +453,68 @@ def summarise(per_seed: pd.DataFrame, served_seed: int) -> pd.DataFrame:
         columns={"auc": "served_auc", "low": "served_low", "high": "served_high"}
     )
     return summary.merge(served, on=keys, how="left")
+
+
+def confirm_probe(
+    frozen: list[dict],
+    served: pd.DataFrame,
+    boots: dict[tuple[str, str, str, str], np.ndarray],
+) -> pd.DataFrame:
+    """
+    Test frozen probe hypotheses: one-sided bootstrap p, Holm-adjusted.
+
+    A hypothesis' method is ``<view>_<probe>_<latent>_<time>`` (e.g.
+    ``free_pair_linear_mean_end``); its metric ``auc_minus_half`` is the AUC
+    minus 0.5.
+
+    Parameters
+    ----------
+    frozen : list[dict]
+        ``method, metric, sign`` from ``read_hypotheses``.
+    served : pd.DataFrame
+        The served seed's rows of :func:`probe_states` with ``time``.
+    boots : dict
+        Bootstrap AUCs per ``(time, latent, view, probe)``.
+
+    Returns
+    -------
+    pd.DataFrame
+        One row per hypothesis: ``method, metric, sign, auc, low, high, p,
+        p_holm, supported``; an unknown method gets NaN and is not adjusted.
+    """
+    from latent_trainer.paths.compare.geometry import holm, one_sided_p
+
+    keys = {
+        f"{view}_{probe}_{latent}_{time}": (time, latent, view, probe)
+        for time, latent, view, probe in boots
+    }
+    rows, p_values = [], []
+    for h in frozen:
+        key = keys.get(h["method"])
+        p = np.nan if key is None else one_sided_p(boots[key] - 0.5, h["sign"])
+        p_values.append(p)
+        match = pd.DataFrame()
+        if key is not None:
+            time, latent, view, probe = key
+            match = served[
+                (served["time"] == time)
+                & (served["latent"] == latent)
+                & (served["view"] == view)
+                & (served["probe"] == probe)
+            ]
+        rows.append(
+            {
+                "method": h["method"],
+                "metric": h["metric"],
+                "sign": "+" if h["sign"] > 0 else "-",
+                "auc": float(match["auc"].iloc[0]) if len(match) else np.nan,
+                "low": float(match["low"].iloc[0]) if len(match) else np.nan,
+                "high": float(match["high"].iloc[0]) if len(match) else np.nan,
+                "p": p,
+            }
+        )
+    adjusted = iter(holm([p for p in p_values if np.isfinite(p)]))
+    for row in rows:
+        row["p_holm"] = next(adjusted) if np.isfinite(row["p"]) else np.nan
+        row["supported"] = bool(row["p_holm"] < 0.05)
+    return pd.DataFrame(rows)

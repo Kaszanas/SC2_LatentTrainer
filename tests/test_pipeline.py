@@ -312,6 +312,34 @@ def test_path_geometry_tests_frozen_hypotheses_only_on_held_out(tmp_path, monkey
     assert ood[ood.index("--advice_run") + 1] == "advice_outcome_ood_controllable"
 
 
+def test_realism_and_test_probe_wait_for_their_frozen_files(tmp_path, monkeypatch):
+    """Validation realism is descriptive; held-out runs need the frozen files."""
+    import latent_trainer.pipeline.stages as stages_module
+
+    ctx = _ctx(tmp_path)
+    _trained(ctx)
+    stages = {stage.name: stage for stage in all_stages()}
+    val = stages["path_realism"].build(ctx)[0].args
+    assert "--hypotheses" not in val
+    assert val[val.index("--run") + 1] == "moments_end_all"
+    realism = tmp_path / "realism.json"
+    probe = tmp_path / "probe.json"
+    monkeypatch.setattr(stages_module, "REALISM_HYPOTHESES", realism)
+    monkeypatch.setattr(stages_module, "FREE_PROBE_HYPOTHESES", probe)
+    for name in ("test_path_realism", "ood_path_realism", "test_free_probe"):
+        with pytest.raises(Pending, match="freeze"):
+            stages[name].build(ctx)
+    realism.write_text("{}")
+    probe.write_text("{}")
+    ood = stages["ood_path_realism"].build(ctx)[0].args
+    assert ood[ood.index("--run") + 1] == "moments_end_d4000"
+    assert ood[ood.index("--hypotheses") + 1] == str(realism)
+    test = stages["test_free_probe"].build(ctx)[0].args
+    assert test[test.index("--split") + 1] == "test"
+    assert test[test.index("--hypotheses") + 1] == str(probe)
+    assert "ood_free_probe" not in stages
+
+
 def test_every_generated_command_parses(tmp_path, monkeypatch):
     """Each stage's commands name existing options of the real CLIs."""
     import latent_trainer.pipeline.stages as stages_module

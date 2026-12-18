@@ -721,7 +721,9 @@ def holm(p_values: list[float]) -> list[float]:
     return adjusted.tolist()
 
 
-def read_hypotheses(path: Path) -> list[dict]:
+def read_hypotheses(
+    path: Path, allowed: tuple[str, ...] = OUTCOME_METRICS
+) -> list[dict]:
     """
     Read the frozen hypotheses of the held-out test.
 
@@ -729,7 +731,10 @@ def read_hypotheses(path: Path) -> list[dict]:
     ----------
     path : Path
         JSON ``{"hypotheses": [{"method", "metric", "sign"}, ...]}``; ``sign``
-        is ``"+"`` or ``"-"`` (the expected sign of the interaction).
+        is ``"+"`` or ``"-"`` (the expected sign of the tested quantity).
+    allowed : tuple[str, ...]
+        Metrics the reading command can test; by default the path-geometry
+        outcome metrics.
 
     Returns
     -------
@@ -746,10 +751,8 @@ def read_hypotheses(path: Path) -> list[dict]:
         raise ValueError(f"{path} lists no hypotheses")
     out = []
     for entry in entries:
-        if entry.get("metric") not in OUTCOME_METRICS:
-            raise ValueError(
-                f"unknown metric in {entry}; choose from {OUTCOME_METRICS}"
-            )
+        if entry.get("metric") not in allowed:
+            raise ValueError(f"unknown metric in {entry}; choose from {allowed}")
         if entry.get("sign") not in ("+", "-") or not entry.get("method"):
             raise ValueError(f"{entry} needs a method and a sign '+' or '-'")
         out.append(

@@ -3522,6 +3522,19 @@ def free_swap(
     default=DATA_DIR / "splits.json",
     show_default=True,
 )
+@click.option(
+    "--split",
+    type=click.Choice(["val", "test"]),
+    default="val",
+    show_default=True,
+    help="Games the probes are scored on (test: served seed only, written once).",
+)
+@click.option(
+    "--hypotheses",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=None,
+    help="Frozen hypotheses (committed JSON); required on test.",
+)
 @click.option("--batch_size", type=int, default=32, show_default=True)
 @click.option("--max_train", type=int, default=20_000, show_default=True)
 @click.option("--n_boot", type=int, default=1000, show_default=True)
@@ -3531,6 +3544,8 @@ def free_probe(
     results: Path,
     cache: Path | None,
     splits: Path,
+    split: str,
+    hypotheses: Path | None,
     batch_size: int,
     max_train: int,
     n_boot: int,
@@ -3544,7 +3559,8 @@ def free_probe(
     train and scored on validation, on the posterior mean and on one sample,
     linear on every view and an MLP on the adversary's input. The event model
     is probed at 5 min, 10 min and its last kept tick; the flat model has one
-    whole-game state per game. Validation only: the test split is not read.
+    whole-game state per game. With ``--split test`` only the served event
+    model is probed, on the test games, and the frozen hypotheses are tested.
 
     Parameters
     ----------
@@ -3554,6 +3570,10 @@ def free_probe(
         Training cache; None picks the default for the model.
     splits : Path
         Split manifest.
+    split : str
+        ``val`` or ``test``.
+    hypotheses : Path | None
+        Frozen hypotheses (``free_probe_hypotheses.json``).
     batch_size : int
         Event games per forward pass.
     max_train : int
@@ -3564,27 +3584,51 @@ def free_probe(
         Seed of the samples, subsamples and probes.
     force : bool
         Overwrite an existing run.
+
+    Raises
+    ------
+    click.ClickException
+        If the output exists, the hypotheses are missing on test or not
+        committed, or the flat model is asked for on test.
     """
     import numpy as np
 
     from latent_trainer.evaluation.free_probe import (
         EVENT_TIMES,
         FLAT_TIME,
+        confirm_probe,
         event_states,
         flat_states,
         probe_states,
         summarise,
     )
     from latent_trainer.models.lightning.lit_guided_vae import LitGuidedVAE
+    from latent_trainer.paths.compare.geometry import frozen_record, read_hypotheses
 
     start = time.time()
     info = json.loads(results.read_text())
-    out_dir = OUTPUT_DIR / "eval" / results.parent.name / "free_probe_val"
-    if (out_dir / "summary.csv").exists() and not force:
+    out_dir = OUTPUT_DIR / "eval" / results.parent.name / f"free_probe_{split}"
+    if split == "val" and (out_dir / "summary.csv").exists() and not force:
         raise click.ClickException(f"{out_dir} exists; use --force to redo.")
+    guard(out_dir, split, force)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     flat = info.get("pipeline") == "guided_vae"
     served_seed = int(info["served"]["seed"])
+    if split == "test" and flat:
+        raise click.ClickException("the flat model is probed on validation only.")
+    if split == "test" and hypotheses is None:
+        raise click.ClickException("--hypotheses is required on test.")
+    frozen: list[dict] = []
+    record = None
+    if hypotheses is not None:
+        try:
+            frozen = read_hypotheses(hypotheses, allowed=("auc_minus_half",))
+            record = frozen_record(hypotheses)
+        except ValueError as error:
+            raise click.ClickException(str(error)) from error
+    runs = [
+        run for run in info["runs"] if split == "val" or int(run["seed"]) == served_seed
+    ]
 
     # Data: the cache and manifest training used.
     if flat:
@@ -3603,9 +3647,10 @@ def free_probe(
         splits_sha = bundle.splits_sha256
 
     rows = []
-    for run in info["runs"]:
+    boots: dict[tuple[str, str, str, str], np.ndarray] = {}
+    for run in runs:
         seed = int(run["seed"])
-        click.echo(f"Seed {seed}: encoding train and validation ...")
+        click.echo(f"Seed {seed}: encoding train and {split} ...")
         if flat:
             flat_model = LitGuidedVAE.load_from_checkpoint(
                 run["checkpoint"], map_location=device
@@ -3623,12 +3668,17 @@ def free_probe(
                 event_model, bundle.train, device, EVENT_TIMES, batch_size=batch_size
             )
             val_by = event_states(
-                event_model, bundle.val, device, EVENT_TIMES, batch_size=batch_size
+                event_model,
+                getattr(bundle, split),
+                device,
+                EVENT_TIMES,
+                batch_size=batch_size,
             )
             states = {name: (train_by[name], val_by[name]) for name in EVENT_TIMES}
             del event_model
         for name, (train, val) in states.items():
             rng = np.random.default_rng([random_state, seed])
+            found: dict[tuple[str, str, str], np.ndarray] = {}
             for row in probe_states(
                 train,
                 val,
@@ -3636,8 +3686,10 @@ def free_probe(
                 random_state,
                 max_train=max_train,
                 n_boot=n_boot if seed == served_seed else 0,
+                boots=found,
             ):
                 rows.append({"seed": seed, "time": name, **row})
+            boots |= {(name, *key): boot for key, boot in found.items()}
         if device.type == "cuda":
             torch.cuda.empty_cache()
 
@@ -3646,19 +3698,27 @@ def free_probe(
     out_dir.mkdir(parents=True, exist_ok=True)
     per_seed.to_csv(out_dir / "per_seed.csv", index=False)
     summary.to_csv(out_dir / "summary.csv", index=False)
+    confirmed = None
+    if frozen:
+        served_rows = per_seed[per_seed["seed"] == served_seed]
+        confirmed = confirm_probe(frozen, served_rows, boots)
+        confirmed.to_csv(out_dir / "confirm.csv", index=False)
     provenance = run_provenance(served_seed, splits_sha, cache_sha, cache)
     run_info = {
         "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "results": str(results),
         "model": "flat" if flat else "event",
+        "split": split,
         "cache": str(cache),
         "cache_sha256": cache_sha,
         "splits_sha256": splits_sha,
-        "seeds": [int(run["seed"]) for run in info["runs"]],
+        "seeds": [int(run["seed"]) for run in runs],
         "served_seed": served_seed,
         "max_train": max_train,
         "n_boot": n_boot,
         "random_state": random_state,
+        "hypotheses": str(hypotheses) if hypotheses else None,
+        "hypotheses_commit": record,
         "git_commit": provenance["prov_git_commit"],
         "git_dirty": provenance["prov_git_dirty"],
         "seconds": round(time.time() - start, 1),
@@ -3666,6 +3726,9 @@ def free_probe(
     (out_dir / "run_info.json").write_text(json.dumps(run_info, indent=2))
     shown = summary[summary["view"].isin(["pair", "free_pair", "free_both"])]
     click.echo(shown.round(3).to_string(index=False))
+    if confirmed is not None:
+        click.echo("\nFrozen hypotheses (one-sided, Holm):")
+        click.echo(confirmed.round(4).to_string(index=False))
     click.echo(f"Done. Outputs in {out_dir}/")
 
 

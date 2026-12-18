@@ -8,6 +8,7 @@ import numpy as np
 import torch
 
 from latent_trainer.paths.compare.geometry_cli import cmd_path_geometry
+from latent_trainer.paths.compare.realism_cli import cmd_path_realism
 from latent_trainer.paths.data import (
     compute_win_latents,
     get_supervised_dim,
@@ -590,6 +591,7 @@ cli.add_command(cmd_tune)
 cli.add_command(cmd_compare_datasets)
 cli.add_command(cmd_replot)
 cli.add_command(cmd_path_geometry)
+cli.add_command(cmd_path_realism)
 
 from latent_trainer.paths.atlas_cli import (  # noqa: E402
     cmd_atlas,

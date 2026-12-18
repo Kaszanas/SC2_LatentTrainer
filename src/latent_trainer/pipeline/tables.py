@@ -67,6 +67,13 @@ PAPER_TABLES = (
     ),
     ("Test: frozen path hypotheses", "{exp}/path_geometry_test/confirm.csv"),
     ("Test: frozen staircase hypothesis", "{exp}/staircase_order_test/confirm.csv"),
+    ("Test: WPA jumps vs fights", "{exp}/wpa_test/tables/jumps_vs_fights.csv"),
+    ("Test: Part A deletion test", "{exp}/moment_causes_test_all/tables/deletion.csv"),
+    ("Test: strategies at moments", "{exp}/paths_test/moments_end/breakdown.csv"),
+    ("Test: route realism", "{exp}/realism_test/summary.csv"),
+    ("Test: frozen realism hypotheses", "{exp}/realism_test/confirm.csv"),
+    ("Test: free-dim probe", "{exp}/free_probe_test/summary.csv"),
+    ("Test: frozen free-dim probe hypothesis", "{exp}/free_probe_test/confirm.csv"),
     ("Amateurs: overall", "{exp}/ood/tables/overall.csv"),
     ("Amateurs: readability per minute", "{exp}/ood/tables/readability.csv"),
     ("Amateurs: calibration", "{exp}/ood/tables/calibration.csv"),
@@ -78,6 +85,8 @@ PAPER_TABLES = (
         "Amateurs: frozen staircase hypothesis",
         "{exp}/staircase_order_ood/confirm.csv",
     ),
+    ("Amateurs: route realism", "{exp}/realism_ood/summary.csv"),
+    ("Amateurs: frozen realism hypotheses", "{exp}/realism_ood/confirm.csv"),
 )
 
 
