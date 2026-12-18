@@ -98,7 +98,11 @@ def across_seeds(seed_table: pd.DataFrame, by: list[str]) -> pd.DataFrame:
 
 
 def served_intervals(
-    long: pd.DataFrame, seed: int, by: list[str], n_boot: int = 2000
+    long: pd.DataFrame,
+    seed: int,
+    by: list[str],
+    n_boot: int = 2000,
+    boot_seed: int = 0,
 ) -> pd.DataFrame:
     """
     Series-clustered 95% intervals of one model's metrics per group.
@@ -113,6 +117,8 @@ def served_intervals(
         Grouping columns.
     n_boot : int
         Bootstrap replicates, by default 2000.
+    boot_seed : int
+        Seed of the resampling, by default 0 (the report's tables).
 
     Returns
     -------
@@ -129,6 +135,7 @@ def served_intervals(
             group["logit"].to_numpy(),
             group["series"].to_numpy(),
             n_boot=n_boot,
+            seed=boot_seed,
         )
         row: dict = dict(zip(by, keys, strict=True))
         row["n"] = summary.pop("n")["value"]
@@ -180,6 +187,43 @@ def readability(long: pd.DataFrame, cohort_min: float) -> pd.DataFrame:
         table = table[table["n"] >= MIN_GAMES_PER_TICK]
         frames.append(table.assign(pool=pool, minute=table["tick"].map(minutes)))
     return pd.concat(frames, ignore_index=True)
+
+
+def served_readability(
+    long: pd.DataFrame, seed: int, n_boot: int = 2000, boot_seed: int = 42
+) -> pd.DataFrame:
+    """
+    Score one model at every tick, with series-clustered intervals.
+
+    The ``all`` pool of :func:`readability` (every game still running, ticks
+    with at least :data:`MIN_GAMES_PER_TICK` games) for one seed, so the
+    curve carries the served model's 95% intervals like the other tables.
+
+    Parameters
+    ----------
+    long : pd.DataFrame
+        Long per-tick prediction table (``tick``, ``t_s``, ``seed``,
+        ``series``, ``label``, ``logit``).
+    seed : int
+        The served seed.
+    n_boot : int
+        Bootstrap replicates, by default 2000.
+    boot_seed : int
+        Seed of the resampling, by default 42.
+
+    Returns
+    -------
+    pd.DataFrame
+        ``pool, tick, minute, n`` and every metric with ``_low``/``_high``.
+    """
+    model = long[long["seed"] == seed]
+    games = model.groupby("tick")["replay_id"].nunique()
+    kept = model[model["tick"].isin(games.index[games >= MIN_GAMES_PER_TICK])]
+    table = served_intervals(kept, seed, ["tick"], n_boot, boot_seed)
+    minutes = long.groupby("tick")["t_s"].first() / 60.0
+    table.insert(0, "pool", "all")
+    table.insert(2, "minute", table["tick"].map(minutes))
+    return table
 
 
 def with_time_to_end(long: pd.DataFrame) -> pd.DataFrame:

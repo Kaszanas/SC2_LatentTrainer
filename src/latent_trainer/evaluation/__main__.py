@@ -3732,6 +3732,100 @@ def free_probe(
     click.echo(f"Done. Outputs in {out_dir}/")
 
 
+@cli.command("readability-served")
+@click.option(
+    "--results",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=OUTPUT_DIR / "hpo" / "event_v1" / "final_results.json",
+    show_default=True,
+    help="final_results.json of the event model.",
+)
+@click.option(
+    "--split", type=click.Choice(["test", "ood"]), default="test", show_default=True
+)
+@click.option("--n_boot", type=int, default=2000, show_default=True)
+@click.option("--boot_seed", type=int, default=42, show_default=True)
+@click.option("--force", is_flag=True, help="Overwrite an existing table.")
+def readability_served(
+    results: Path, split: str, n_boot: int, boot_seed: int, force: bool
+) -> None:
+    """
+    Score the served model over game time, with 95% intervals.
+
+    Reads the saved predictions of a held-out split (no model is run) and
+    writes ``<split>/tables/readability_served.csv``: the ``all`` pool of
+    ``readability.csv`` for the served seed, with series-clustered intervals.
+    Checks first that the seed mean of the per-seed AUC reproduces
+    ``readability.csv``.
+
+    Parameters
+    ----------
+    results : Path
+        ``final_results.json`` of the event model.
+    split : str
+        ``test`` or ``ood``.
+    n_boot : int
+        Bootstrap replicates.
+    boot_seed : int
+        Seed of the resampling.
+    force : bool
+        Overwrite an existing table.
+
+    Raises
+    ------
+    click.ClickException
+        If an input is missing, the table exists, or the check fails.
+    """
+    import numpy as np
+
+    from latent_trainer.evaluation.strata import (
+        MIN_GAMES_PER_TICK,
+        per_seed,
+        served_readability,
+    )
+
+    experiment_dir = OUTPUT_DIR / "eval" / results.parent.name
+    folder = experiment_dir / split
+    out = folder / "tables" / "readability_served.csv"
+    if out.exists() and not force:
+        raise click.ClickException(f"{out} exists; use --force to redo.")
+    paths = [folder / n for n in ("predictions.parquet", "run_info.json")]
+    paths.append(folder / "tables" / "readability.csv")
+    for path in paths:
+        if not path.exists():
+            raise click.ClickException(f"{path} missing; run test --split {split}")
+    served = int(json.loads((folder / "run_info.json").read_text())["served_seed"])
+    long = pd.read_parquet(paths[0])
+
+    # Checks: the seed mean of the per-seed AUC reproduces readability.csv.
+    saved = pd.read_csv(paths[2])
+    saved = saved[saved["pool"] == "all"].set_index("tick")["auc_mean"]
+    seeds = per_seed(long, ["tick"])
+    seeds = seeds[seeds["n"] >= MIN_GAMES_PER_TICK]
+    mean = seeds.groupby("tick")["auc"].mean()
+    if not mean.index.equals(saved.index) or not np.allclose(mean, saved):
+        raise click.ClickException("the seed mean does not reproduce readability.csv")
+
+    click.echo(f"Seed {served}: {len(saved)} ticks, {n_boot} resamples of series ...")
+    started = time.time()
+    table = served_readability(long, served, n_boot, boot_seed)
+    if (
+        not table["tick"]
+        .reset_index(drop=True)
+        .equals(saved.index.to_series().reset_index(drop=True))
+    ):
+        raise click.ClickException("the served ticks differ from readability.csv")
+    table.to_csv(out, index=False)
+    nearest = [(table["minute"] - m).abs().idxmin() for m in (2, 5, 10, 15, 20)]
+    shown = table.loc[nearest]
+    click.echo(
+        shown[["minute", "n", "auc", "auc_low", "auc_high"]]
+        .round(3)
+        .to_string(index=False)
+    )
+    click.echo(f"Done in {time.time() - started:.0f} s. Wrote {out}")
+
+
 @cli.command("tail-check")
 @click.option(
     "--cache",

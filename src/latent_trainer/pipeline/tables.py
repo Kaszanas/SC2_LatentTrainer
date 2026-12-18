@@ -73,6 +73,7 @@ PAPER_TABLES = (
     ("Test: route realism", "{exp}/realism_test/summary.csv"),
     ("Test: frozen realism hypotheses", "{exp}/realism_test/confirm.csv"),
     ("Test: free-dim probe", "{exp}/free_probe_test/summary.csv"),
+    ("Test: readability, served model", "{exp}/test/tables/readability_served.csv"),
     ("Test: frozen free-dim probe hypothesis", "{exp}/free_probe_test/confirm.csv"),
     ("Amateurs: overall", "{exp}/ood/tables/overall.csv"),
     ("Amateurs: readability per minute", "{exp}/ood/tables/readability.csv"),
@@ -87,6 +88,7 @@ PAPER_TABLES = (
     ),
     ("Amateurs: route realism", "{exp}/realism_ood/summary.csv"),
     ("Amateurs: frozen realism hypotheses", "{exp}/realism_ood/confirm.csv"),
+    ("Amateurs: readability, served model", "{exp}/ood/tables/readability_served.csv"),
 )
 
 

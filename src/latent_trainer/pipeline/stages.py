@@ -883,6 +883,23 @@ def _path_geometry(split: str, tag: str) -> Callable[[Context], list[Step]]:
     return build
 
 
+def _readability_served(split: str) -> Callable[[Context], list[Step]]:
+    """
+    Return the builder of the served model's curve over game time.
+
+    Parameters
+    ----------
+    split : str
+        ``test`` or ``ood``.
+    """
+
+    def build(ctx: Context) -> list[Step]:
+        _, results = _served(ctx)
+        return [Run(EVALUATION, ("readability-served", *results, "--split", split))]
+
+    return build
+
+
 def _path_realism(split: str, tag: str) -> Callable[[Context], list[Step]]:
     """
     Return the builder of the realism check of a split's moment paths.
@@ -996,6 +1013,7 @@ def _held_out(split: str, tag: str) -> list[Stage]:
     group = "held_out"
     stages = [
         Stage(f"{split}_predictions", group, _held_out_predictions(split)),
+        Stage(f"{split}_readability_served", group, _readability_served(split)),
         Stage(
             f"{split}_strategies",
             group,

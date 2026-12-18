@@ -20,6 +20,7 @@ from latent_trainer.evaluation.strata import (
     per_seed,
     readability,
     served_intervals,
+    served_readability,
     with_time_to_end,
 )
 from latent_trainer.features.splits import ReplayRef
@@ -161,6 +162,20 @@ def test_served_intervals_bracket_the_point_estimate():
     table = served_intervals(final, seed=1, by=["scope"], n_boot=100)
     assert (table["accuracy_low"] <= table["accuracy"]).all()
     assert (table["accuracy"] <= table["accuracy_high"]).all()
+
+
+def test_served_readability_matches_the_all_pool():
+    """Same ticks and point values as readability's 'all' pool, with intervals."""
+    long = _long(n_games=80)  # long games: 40 (< 50), so their ticks drop out
+    table = served_readability(long, seed=2, n_boot=100)
+    curve = readability(long, cohort_min=5.0)
+    pool = curve[(curve["pool"] == "all") & (curve["seed"] == 2)]
+    assert table["tick"].tolist() == pool["tick"].tolist() == list(range(10))
+    np.testing.assert_allclose(table["auc"], pool["auc"])
+    np.testing.assert_allclose(table["minute"], pool["minute"])
+    assert (table["pool"] == "all").all() and (table["n"] == 80).all()
+    assert (table["auc_low"] <= table["auc"]).all()
+    assert (table["auc"] <= table["auc_high"]).all()
 
 
 def test_build_report_writes_tables_and_figures(tmp_path):
