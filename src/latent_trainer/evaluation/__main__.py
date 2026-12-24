@@ -3503,6 +3503,471 @@ def free_swap(
     click.echo(f"Done. Outputs in {out_dir}/")
 
 
+@cli.command("advice-content")
+@click.option(
+    "--results",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    required=True,
+    help="final_results.json of the experiment.",
+)
+@click.option(
+    "--advice_run",
+    default="advice_outcome_val_controllable_allmoments",
+    show_default=True,
+    help="advice-outcome folder (validation) whose states and advice are read.",
+)
+@click.option("--n_boot", type=int, default=500, show_default=True)
+@click.option("--seed", type=int, default=42, show_default=True)
+@click.option(
+    "--gate_rows",
+    type=int,
+    default=50,
+    show_default=True,
+    help="Moment rows whose strategy advice is decoded again before the run.",
+)
+@click.option("--force", is_flag=True, help="Overwrite an earlier output.")
+def advice_content(
+    results: Path, advice_run: str, n_boot: int, seed: int, gate_rows: int, force: bool
+) -> None:
+    """
+    Describe what the advice says and whether its non-population part counts.
+
+    Post-processes a validation advice-outcome run (``PAPER_TEST_CHECKS.md``
+    Part D): D1 channels named, D2 cosine to the champions' direction A, D3
+    share explained by time x matchup, D4 constant "more X" advice against
+    real outcomes, D5 the advice minus A against real outcomes (shuffle
+    partners recovered from the saved nulls), D6 channel rankings of single
+    path steps. Stops before writing anything unless the saved alignments,
+    A's coefficient and a sample of the strategy advice reproduce.
+
+    Parameters
+    ----------
+    results : Path
+        ``final_results.json`` of the experiment.
+    advice_run : str
+        advice-outcome folder (validation, all moments).
+    n_boot : int
+        Bootstrap resamples of games.
+    seed : int
+        Seed of the bootstrap and of the gate sample.
+    gate_rows : int
+        Rows decoded again by the gate.
+    force : bool
+        Overwrite an existing output.
+
+    Raises
+    ------
+    click.ClickException
+        If an input is missing, the run is not on validation, the output
+        exists, or a gate fails.
+    """
+    import pickle
+
+    import numpy as np
+
+    from latent_trainer.evaluation import advice_content as content
+    from latent_trainer.evaluation.advice_outcome import (
+        alignment,
+        compare_sources,
+        decode_next,
+        evaluate_source,
+        fit_logistic,
+    )
+    from latent_trainer.paths.compare.geometry import resample_by_arc
+
+    info = json.loads(results.read_text())
+    served = int(info["served"]["seed"])
+    experiment_dir = OUTPUT_DIR / "eval" / results.parent.name
+    advice_dir = experiment_dir / advice_run
+    names_in = ("states.parquet", "run_info.json", "advice.npz", "summary.csv")
+    needed = {name: advice_dir / name for name in names_in}
+    for need in needed.values():
+        if not need.exists():
+            raise click.ClickException(f"{need} missing.")
+    advice_info = json.loads(needed["run_info.json"].read_text())
+    if advice_info["split"] != "val":
+        raise click.ClickException("advice-content reads a validation advice run only.")
+    out_dir = split_dir(experiment_dir, "advice_content", "val")
+    if (out_dir / "run_info.json").exists() and not force:
+        raise click.ClickException(f"{out_dir} exists; pass --force to overwrite.")
+    run_dir = split_dir(experiment_dir, "paths", "val") / advice_info["strategy_run"]
+    for name in ("report.pkl", "samples.csv"):
+        needed[name] = run_dir / name
+        if not needed[name].exists():
+            raise click.ClickException(f"{needed[name]} missing.")
+
+    states = pd.read_parquet(needed["states.parquet"])
+    saved = dict(np.load(needed["advice.npz"]))
+    names = list(advice_info["channels"])
+    observed, scale = saved["observed"], saved["scale"]
+    n = len(states)
+    if observed.shape != (n, len(names)):
+        raise click.ClickException("advice.npz rows or channels do not match.")
+    strategies = list(content.STRATEGIES)
+    sources = ["A", "B", *strategies]
+    missing = sorted(set(sources) - set(saved))
+    if missing:
+        raise click.ClickException(f"Not in advice.npz: {missing}")
+    anchor_set = states["anchor_set"].to_numpy()
+    anchor_s = states["anchor_s"].to_numpy(float)
+    phases = content.phase_of(anchor_s)
+    games = states["game"].to_numpy()
+    window_s = float(advice_info["window_s"])
+    cell = (
+        (states["anchor_s"] // window_s).astype(int).astype(str)
+        + "|"
+        + states["race"].astype(str)
+        + "|"
+        + states["opponent"].astype(str)
+    ).to_numpy()
+    # The advice run's shuffle groups also split by anchor set:
+    group = np.array([f"{a}|{c}" for a, c in zip(anchor_set, cell)])
+    moments = anchor_set == "moments"
+    gates: dict = {}
+
+    # Gate 1: every saved alignment comes from the saved arrays.
+    click.echo("Gate: alignments ...")
+    try:
+        gates["alignments_checked"] = content.gate_alignments(states, saved, sources)
+    except ValueError as error:
+        raise click.ClickException(f"Gate failed: {error}") from error
+
+    # Gate 2: A's coefficient (a full-data fit, no bootstrap) is table 19's.
+    table19 = pd.read_csv(needed["summary.csv"])
+    gates["coef_A"] = {}
+    for name, part in states.groupby("anchor_set", sort=False):
+        data = part.dropna(subset=["align_A"])
+        again = float(
+            fit_logistic(
+                data[["logit_p", "align_A"]].to_numpy(float),
+                data["won"].to_numpy(float),
+            )[2]
+        )
+        row = table19[(table19["anchor_set"] == name) & (table19["source"] == "A")]
+        if len(row) != 1 or abs(again - float(row["coef"].iloc[0])) > 1e-12:
+            raise click.ClickException(f"Gate failed: A's coefficient at {name}.")
+        gates["coef_A"][name] = again
+
+    # Gate 3: shuffle partners recovered from the saved nulls, none unmatched.
+    click.echo("Gate: recovering shuffle partners ...")
+    partners: dict[str, np.ndarray] = {}
+    partner_rows, partner_counts = [], {}
+    for source in ["B", *strategies]:
+        partner, status, ties = content.recover_partners(
+            states[f"null_{source}"].to_numpy(float),
+            observed,
+            saved[source],
+            scale,
+            group,
+            games,
+        )
+        counts = pd.Series(status).value_counts().to_dict()
+        partner_counts[source] = {k: int(v) for k, v in counts.items()}
+        if counts.get("unmatched", 0):
+            raise click.ClickException(
+                f"Gate failed: {counts['unmatched']} {source} nulls match no partner."
+            )
+        partners[source] = partner
+        partner_rows.append(
+            pd.DataFrame(
+                {
+                    "row": np.arange(n),
+                    "source": source,
+                    "partner": partner,
+                    "status": status.astype(str),
+                    "n_candidates": [
+                        max(len(t), int(p >= 0)) for t, p in zip(ties, partner)
+                    ],
+                }
+            )
+        )
+    gates["partners"] = partner_counts
+
+    # Gate 4: the strategy advice is the decoded path end minus start.
+    click.echo("Loading paths and model ...")
+    report = pickle.loads(needed["report.pkl"].read_bytes())
+    samples = pd.read_csv(needed["samples.csv"]).set_index("sample_idx")
+    at_key = {
+        (int(g), int(p), round(float(t), 3)): i
+        for i, g, p, t in zip(
+            np.flatnonzero(moments),
+            states["game"][moments],
+            states["player"][moments],
+            states["start_s"][moments],
+        )
+    }
+    position = {
+        int(idx): at_key[key]
+        for idx, key in zip(
+            samples.index,
+            zip(
+                samples["game"].astype(int),
+                samples["player"].astype(int),
+                samples["start_s"].astype(float).round(3),
+            ),
+        )
+        if key in at_key
+    }
+    wanted = set(strategies) | {f"staircase_{s}" for s in strategies}
+    paths: list[tuple[str, int, np.ndarray, int]] = []
+    for result in report.results:
+        at = position.get(int(result.sample_idx))
+        if result.method_name not in wanted or at is None or result.error is not None:
+            continue
+        path = np.asarray(result.path_z, dtype=np.float64)
+        if np.isfinite(path).all():
+            race = int(samples.at[int(result.sample_idx), "race"])
+            paths.append((str(result.method_name), int(at), path, race))
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    vae = cast(
+        suEventGuidedVAE, load_event_model(info["served"]["checkpoint"], device).model
+    )
+    kept = list(vae.transform.output_names)
+    kept_index = np.array([kept.index(name) for name in names])
+    main_paths = [p for p in paths if p[0] in strategies]
+    picked = np.random.default_rng(seed).choice(
+        len(main_paths), size=min(gate_rows, len(main_paths)), replace=False
+    )
+    worst = 0.0
+    for k in picked:
+        method, i, path, race = main_paths[k]
+        decoded = decode_next(vae, path[[0, -1]], anchor_s[i], race)
+        again = (decoded[1] - decoded[0])[kept_index]
+        if not np.allclose(
+            again, saved[method][i], rtol=1e-5, atol=1e-6, equal_nan=True
+        ):
+            raise click.ClickException(
+                f"Gate failed: {method} advice at row {i} does not reproduce."
+            )
+        worst = max(worst, float(np.nanmax(np.abs(again - saved[method][i]))))
+    gates["decode_sample"] = {"rows": len(picked), "max_abs_diff": worst}
+    click.echo(f"Gates passed: {json.dumps(gates['partners'])}")
+
+    # Scaled advice; strategies only at moments, A and B everywhere.
+    w = {s: content.scaled(saved[s], scale) for s in sources}
+    row_sets = {s: moments if s in strategies else np.ones(n, bool) for s in sources}
+
+    def views(source: str) -> list[tuple[str, np.ndarray]]:
+        """
+        Row sets reported for a source: moments, and all anchor sets for A, B.
+
+        Parameters
+        ----------
+        source : str
+            Advice source.
+
+        Returns
+        -------
+        list[tuple[str, np.ndarray]]
+            ``(name, mask)`` pairs.
+        """
+        out = [("moments", moments)]
+        if source in ("A", "B"):
+            out.append(("all_sets", row_sets[source]))
+        return out
+
+    # D1: channels named and how many.
+    d1, d1_eff = [], []
+    effective = {s: content.participation(w[s]) for s in sources}
+    for source in sources:
+        for rows_name, mask in views(source):
+            d1.append(
+                content.channel_table(
+                    w[source][mask], names, phases[mask], source
+                ).assign(rows=rows_name)
+            )
+            for row in content.spread_rows(
+                effective[source][mask],
+                phases[mask],
+                {"source": source, "rows": rows_name},
+            ):
+                row.pop("share_above_0_9")
+                d1_eff.append(
+                    {
+                        k
+                        if k in ("source", "rows", "phase", "n")
+                        else f"effective_{k}": v
+                        for k, v in row.items()
+                    }
+                )
+    # D2: cosine to A.
+    d2 = []
+    for source in ["B", *strategies]:
+        cosine = content.row_cosine(w[source], w["A"])
+        for rows_name, mask in views(source):
+            for row in content.spread_rows(
+                cosine[mask], phases[mask], {"source": source, "rows": rows_name}
+            ):
+                d2.append(
+                    {
+                        f"cos_{k}" if k in ("median", "q25", "q75") else k: v
+                        for k, v in row.items()
+                    }
+                )
+    # D3: share explained by the time x matchup cell.
+    d3 = []
+    for source in sources:
+        unit = content.unit(w[source])
+        for name in pd.unique(anchor_set):
+            mask = (anchor_set == name) & row_sets[source]
+            if mask.any():
+                d3.append(
+                    {"source": source, "anchor_set": name}
+                    | content.cell_r2(unit[mask], cell[mask])
+                )
+
+    rng = np.random.default_rng(seed)
+    frame = states[["anchor_set", "game", "player", "start_s", "won", "logit_p"]].copy()
+    for source in sources:
+        frame[f"align_{source}"] = states[f"align_{source}"]
+    # D4: constant advice against real outcomes.
+    click.echo("D4: trivial advice ...")
+    trivial = {
+        name: content.trivial_advice(names, scale, raised)
+        for name, raised in content.TRIVIAL.items()
+    }
+    trivial["more_army_raw"] = content.trivial_advice(
+        names, scale, content.TRIVIAL["more_army"], raw=True
+    )
+    for name, vectors in trivial.items():
+        frame[f"align_{name}"] = [
+            alignment(observed[i], vectors[i], scale[i]) for i in range(n)
+        ]
+    d4, d4_vs = [], []
+    for name, part in frame.groupby("anchor_set", sort=False):
+        for triv in trivial:
+            if part[f"align_{triv}"].notna().sum() >= 50:
+                d4.append(
+                    {"anchor_set": name, "source": triv}
+                    | evaluate_source(part, f"align_{triv}", None, rng, n_boot)
+                )
+        for source in ["A", *strategies]:
+            if part[f"align_{source}"].notna().sum() < 50:
+                continue
+            for triv in trivial:
+                d4_vs.append(
+                    {"anchor_set": name, "first": source, "second": triv}
+                    | compare_sources(
+                        part, f"align_{source}", f"align_{triv}", rng, n_boot
+                    )
+                )
+    # D5: the advice minus A, own and for the recovered partner.
+    click.echo("D5: residual beyond A ...")
+    for source in ["B", *strategies]:
+        own = content.residual(w[source], w["A"])
+        partner = partners[source]
+        has = partner >= 0
+        other = np.full_like(own, np.nan)
+        other[has] = content.residual(
+            content.scaled(saved[source][partner[has]], scale[has]), w["A"][has]
+        )
+        frame[f"align_res_{source}"] = [
+            alignment(observed[i], own[i] * scale[i], scale[i]) for i in range(n)
+        ]
+        frame[f"null_res_{source}"] = [
+            alignment(observed[i], other[i] * scale[i], scale[i]) for i in range(n)
+        ]
+    d5 = []
+    for name, part in frame.groupby("anchor_set", sort=False):
+        for source in ["B", *strategies]:
+            if part[f"align_res_{source}"].notna().sum() >= 50:
+                d5.append(
+                    {"anchor_set": name, "source": source}
+                    | evaluate_source(
+                        part, f"align_res_{source}", f"null_res_{source}", rng, n_boot
+                    )
+                )
+    # D6: channel rankings of single steps along each path.
+    click.echo(f"D6: decoding {len(paths)} paths ...")
+    started = time.time()
+    rhos: dict[str, list[np.ndarray]] = {}
+    same: dict[str, list[bool]] = {}
+    end_gap = 0.0
+    for method, i, path, race in paths:
+        # Staircases keep their one-dim steps; the rest are resampled by arc:
+        points = path if method.startswith("staircase_") else resample_by_arc(path, 20)
+        raw = decode_next(vae, points, anchor_s[i], race)[:, kept_index]
+        if method in strategies:
+            gap = np.nanmax(np.abs((raw[-1] - raw[0]) - saved[method][i]), initial=0.0)
+            end_gap = max(end_gap, float(gap))
+        rho, top = content.step_rankings(content.scaled(raw, scale[i][None, :]))
+        rhos.setdefault(method, []).append(rho)
+        same.setdefault(method, []).append(top)
+    d6 = pd.concat(
+        [content.summarise_steps(rhos[m], same[m], m) for m in rhos], ignore_index=True
+    )
+    click.echo(f"  {time.time() - started:.0f} s; max end-start gap {end_gap:.3g}")
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tables_out = {
+        "d1_channels": pd.concat(d1, ignore_index=True),
+        "d1_effective": pd.DataFrame(d1_eff),
+        "d2_cosine_vs_A": pd.DataFrame(d2),
+        "d3_player_share": pd.DataFrame(d3),
+        "d4_trivial": pd.DataFrame(d4),
+        "d4_vs_trivial": pd.DataFrame(d4_vs),
+        "d5_residual": pd.DataFrame(d5),
+        "d6_step_rankings": d6,
+    }
+    for name, table in tables_out.items():
+        table.to_csv(out_dir / f"{name}.csv", index=False)
+    pd.concat(partner_rows, ignore_index=True).to_parquet(out_dir / "partners.parquet")
+    provenance = run_provenance(served, "", "", Path(""))
+    (out_dir / "run_info.json").write_text(
+        json.dumps(
+            {
+                "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "results": str(results),
+                "split": "val",
+                "served_seed": served,
+                "advice_run": advice_run,
+                "strategy_run": advice_info["strategy_run"],
+                "inputs_sha256": {k: file_sha256(p) for k, p in needed.items()},
+                "git_commit": provenance["prov_git_commit"],
+                "git_dirty": provenance["prov_git_dirty"],
+                "seed": seed,
+                "n_boot": n_boot,
+                "window_s": window_s,
+                "phase_edges_s": list(content.PHASE_EDGES),
+                "channels": names,
+                "trivial": {k: list(v) for k, v in content.TRIVIAL.items()},
+                "trivial_note": (
+                    "more_* weight the raised channels equally in scaled units; "
+                    "more_army_raw is +1 raw on both army channels"
+                ),
+                "d5_null": (
+                    "partner advice minus row's A, both in the row's scale; "
+                    "partners recovered from the advice run's saved nulls, ties "
+                    "take the lowest row"
+                ),
+                "d6_points": "strategies resampled to 20 by arc; staircases raw",
+                "d6_max_end_gap": end_gap,
+                "gates": gates,
+            },
+            indent=2,
+        )
+    )
+    with pd.option_context("display.width", 220, "display.max_columns", 30):
+        overall = tables_out["d2_cosine_vs_A"]
+        click.echo("\nD2 cosine to A (moments, all phases):")
+        click.echo(
+            overall[(overall["rows"] == "moments") & (overall["phase"] == "all")]
+            .round(3)
+            .to_string()
+        )
+        click.echo("\nD3 player share:")
+        click.echo(tables_out["d3_player_share"].round(3).to_string())
+        columns = ["anchor_set", "source", "n", "coef", "coef_low", "coef_high"]
+        click.echo("\nD4 trivial advice:")
+        click.echo(tables_out["d4_trivial"][columns].round(3).to_string())
+        click.echo("\nD5 residual beyond A:")
+        columns += ["coef_minus_shuffled", "coef_minus_shuffled_low"]
+        click.echo(tables_out["d5_residual"][columns].round(3).to_string())
+        click.echo("\nD6 step rankings:")
+        click.echo(d6.round(3).to_string())
+    click.echo(f"Done. Outputs in {out_dir}/")
+
+
 @cli.command("free-probe")
 @click.option(
     "--results",

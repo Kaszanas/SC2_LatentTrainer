@@ -767,6 +767,20 @@ def _free_swap(ctx: Context) -> list[Step]:
     return [Run(EVALUATION, ("free-swap", *results, "--advice_run", advice_run))]
 
 
+def _advice_content(ctx: Context) -> list[Step]:
+    """
+    Describe what the validation advice says (Part D).
+
+    Parameters
+    ----------
+    ctx : Context
+        Paths and settings.
+    """
+    _, results = _served(ctx)
+    advice_run = _advice_name("val", "all", "controllable")
+    return [Run(EVALUATION, ("advice-content", *results, "--advice_run", advice_run))]
+
+
 def _feedback(split: str, tag: str) -> Callable[[Context], list[Step]]:
     """
     Return the builder of the feedback report on a split.
@@ -1071,6 +1085,7 @@ def all_stages(rows: tuple[str, ...] = tuple(ABLATIONS)) -> list[Stage]:
         Stage("advice", "served", _advice("val", "all", ("controllable", "all"))),
         Stage("staircase_order", "served", _staircase_order("val", "all")),
         Stage("free_swap", "served", _free_swap),
+        Stage("advice_content", "served", _advice_content),
         Stage("path_realism", "served", _path_realism("val", "all")),
         Stage("feedback", "served", _feedback("val", "all")),
     ]

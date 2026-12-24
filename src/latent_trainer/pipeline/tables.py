@@ -89,6 +89,14 @@ PAPER_TABLES = (
     ("Amateurs: route realism", "{exp}/realism_ood/summary.csv"),
     ("Amateurs: frozen realism hypotheses", "{exp}/realism_ood/confirm.csv"),
     ("Amateurs: readability, served model", "{exp}/ood/tables/readability_served.csv"),
+    ("Part D: channels the advice names", "{exp}/advice_content_val/d1_channels.csv"),
+    ("Part D: effective channels", "{exp}/advice_content_val/d1_effective.csv"),
+    ("Part D: cosine to A", "{exp}/advice_content_val/d2_cosine_vs_A.csv"),
+    ("Part D: player-specific share", "{exp}/advice_content_val/d3_player_share.csv"),
+    ("Part D: trivial advice", "{exp}/advice_content_val/d4_trivial.csv"),
+    ("Part D: advice vs trivial", "{exp}/advice_content_val/d4_vs_trivial.csv"),
+    ("Part D: advice beyond A", "{exp}/advice_content_val/d5_residual.csv"),
+    ("Part D: step rankings", "{exp}/advice_content_val/d6_step_rankings.csv"),
 )
 
 
