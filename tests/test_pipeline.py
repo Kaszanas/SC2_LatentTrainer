@@ -177,7 +177,8 @@ def test_every_training_stage_passes_a_gpu_share(tmp_path):
             args = stage.build(ctx)[-1].args
             shares[stage.name] = args[args.index("--gpus_per_trial") + 1]
     assert shares["train_final"] == "0.25" and shares["ablation_A0"] == "0.25"
-    assert shares["ablation_A4"] == "0.5" and len(shares) == 9
+    assert shares["ablation_A4"] == "0.5" and shares["ablation_T0"] == "0.5"
+    assert len(shares) == 10
 
 
 def test_strategy_runs_use_each_seeds_flow_and_the_tuned_settings(tmp_path):

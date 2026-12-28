@@ -71,9 +71,10 @@ result of the hyperparameter search, so the search is not repeated (section 7).
 | data | `eda_metadata` | Replay metadata (players, events) for the test report |
 | train | `train_final` | Train the model with 5 seeds; the seed with the median validation objective is served |
 | train | `probes` | Validation predictions, calibration, win-probability curves of every seed, moments, exported latents, latent atlas |
-| architecture | `ablation_<row>` | Train each variant: 5 seeds (A0, A2, A3, A4, J) or 3 seeds (D, T15, Tc) |
+| architecture | `ablation_<row>` | Train each variant: 5 seeds (A0, A2, A3, A4, J) or 3 seeds (D, T15, Tc, T0) |
 | architecture | `probes_<row>` | The same validation steps for each variant |
 | architecture | `compare_architectures` | Compare the variants and apply the selection rule fixed in advance |
+| architecture | `tail_cut` | Score the baseline and T0 (no tail cut, never served) on whole games: the cut tail alone, AUC per share of the game |
 | served | `selected_probes` | Runs only if a variant replaced the baseline |
 | served | `tail_check`, `interpret_val` | Readability of the game's tail; attribution checks |
 | served | `free_probe` | Post-hoc probes: is the outcome still readable from the free dims (posterior mean vs one sample, linear vs MLP), every seed |

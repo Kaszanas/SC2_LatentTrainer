@@ -482,3 +482,107 @@ def collapse_tail_slices(
     tick_s = TICK_INTERVAL_LOOPS / GAME_LOOPS_PER_SECOND
     ticks = np.rint(np.nan_to_num(seconds, nan=0.0) / tick_s).astype(np.int64)
     return -(-ticks // slice_ticks)
+
+
+def tail_mask(
+    ticks: pd.DataFrame, keep_slices: dict[str, int], slice_ticks: int
+) -> np.ndarray:
+    """
+    Mark the ticks the standard tail cut removes.
+
+    Parameters
+    ----------
+    ticks : pd.DataFrame
+        Full-game per-tick predictions with ``replay_id`` and ``tick``.
+    keep_slices : dict[str, int]
+        Per replay, the slices the cut keeps
+        (``EventSequenceDataset.keep_slices``).
+    slice_ticks : int
+        Ticks per slice.
+
+    Returns
+    -------
+    np.ndarray
+        True where the tick's slice is at or after the kept slices.
+    """
+    keep = ticks["replay_id"].map(keep_slices).to_numpy(np.int64)
+    return ticks["tick"].to_numpy(np.int64) // slice_ticks >= keep
+
+
+def share_bins(ticks: pd.DataFrame, n_bins: int = 10) -> np.ndarray:
+    """
+    Bin each tick by the share of its game already played.
+
+    Parameters
+    ----------
+    ticks : pd.DataFrame
+        Full-game per-tick predictions with ``tick`` (0-based) and
+        ``n_ticks`` (the game's ticks).
+    n_bins : int
+        Equal bins of game share, by default 10.
+
+    Returns
+    -------
+    np.ndarray
+        Bin per tick in ``0 .. n_bins - 1``: bin ``b`` holds ticks with
+        ``tick / n_ticks`` in ``[b / n_bins, (b + 1) / n_bins)``.
+    """
+    tick = ticks["tick"].to_numpy(np.int64)
+    n = ticks["n_ticks"].to_numpy(np.int64)
+    return np.minimum(tick * n_bins // n, n_bins - 1)
+
+
+def count_within(ticks: pd.DataFrame) -> pd.DataFrame:
+    """
+    Reset ``n_ticks`` to each game's ticks in a subset.
+
+    Game-weighted metrics weight a tick by ``1 / n_ticks``; within a subset
+    every game then counts once.
+
+    Parameters
+    ----------
+    ticks : pd.DataFrame
+        A subset of per-tick predictions.
+
+    Returns
+    -------
+    pd.DataFrame
+        A copy with ``n_ticks`` counted within the subset.
+    """
+    out = ticks.copy()
+    out["n_ticks"] = out.groupby("replay_id")["tick"].transform("size")
+    return out
+
+
+def head_gap(full: pd.DataFrame, cut: pd.DataFrame) -> float:
+    """
+    Largest logit difference between full-game and cut-game predictions.
+
+    The model is causal, so the ticks the cut keeps must get the same
+    logits whether or not the end of the game is passed in.
+
+    Parameters
+    ----------
+    full : pd.DataFrame
+        Predictions on whole games (``replay_id``, ``tick``, ``logit``).
+    cut : pd.DataFrame
+        Predictions on the cut games, the same columns.
+
+    Returns
+    -------
+    float
+        ``max |logit_full - logit_cut|`` over the cut's ticks.
+
+    Raises
+    ------
+    ValueError
+        If a tick of the cut is missing from the full predictions.
+    """
+    keys = ["replay_id", "tick"]
+    both = cut[keys + ["logit"]].merge(
+        full[keys + ["logit"]], on=keys, how="left", suffixes=("_cut", "_full")
+    )
+    if both["logit_full"].isna().any():
+        raise ValueError("full-game predictions miss ticks of the cut games")
+    gap = np.abs(both["logit_full"].to_numpy() - both["logit_cut"].to_numpy())
+    return float(gap.max()) if len(gap) else 0.0

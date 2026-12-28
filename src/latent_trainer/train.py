@@ -331,8 +331,6 @@ def main(
 
     if sum([sweep, confirm, final]) > 1:
         raise click.BadParameter("use at most one of --sweep, --confirm, --final")
-    if resume and not (confirm or final):
-        raise click.BadParameter("--resume works with --confirm or --final")
     if dataset_filename is None:
         dataset_filename = (
             "cached_dataset_events.pt"
@@ -354,6 +352,9 @@ def main(
         row_config = dict(ABLATIONS[ablation]["config"])
         final_seeds = final_seeds or ABLATIONS[ablation]["seeds"]
         final = True
+    # Resume: checked after --ablation, which implies --final.
+    if resume and not (confirm or final):
+        raise click.BadParameter("--resume works with --confirm or --final")
 
     overrides = {
         "guided_vae_epochs": max_epochs,

@@ -1013,6 +1013,293 @@ def compare_architectures(
     )
 
 
+@cli.command("tail-cut")
+@click.option(
+    "--baseline",
+    default="event_v1",
+    show_default=True,
+    help="Baseline experiment (trained with the tail cut).",
+)
+@click.option(
+    "--row",
+    default="T0",
+    show_default=True,
+    help="Ablation row trained without the cut.",
+)
+@click.option(
+    "--cache",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=DATA_DIR / "cached_dataset_events.pt",
+    show_default=True,
+)
+@click.option(
+    "--splits",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=DATA_DIR / "splits.json",
+    show_default=True,
+)
+@click.option("--n_bins", type=int, default=10, show_default=True)
+@click.option("--n_boot", type=int, default=1000, show_default=True)
+@click.option(
+    "--tolerance",
+    type=float,
+    default=1e-4,
+    show_default=True,
+    help="Largest logit gap allowed between full-game and cut-game predictions.",
+)
+def tail_cut(
+    baseline: str,
+    row: str,
+    cache: Path,
+    splits: Path,
+    n_bins: int,
+    n_boot: int,
+    tolerance: float,
+) -> None:
+    """
+    Score the baseline and the no-cut row on whole validation games.
+
+    Both models read every tick of every validation game. The model is
+    causal, so on the ticks the standard cut keeps the logits must equal the
+    saved ``compare-architectures`` predictions (the gate). Reported: AUC and
+    ECE on the cut tail alone and on the kept part, AUC at the final tick and
+    at the last kept tick, AUC per share of the game, and row minus baseline
+    with intervals from resampling series of games. Validation only.
+
+    Parameters
+    ----------
+    baseline : str
+        Baseline experiment.
+    row : str
+        Ablation row without the cut.
+    cache : Path
+        Events cache the models were trained on.
+    splits : Path
+        Split manifest.
+    n_bins : int
+        Bins of game share.
+    n_boot : int
+        Bootstrap replicates.
+    tolerance : float
+        Gate on the full-game vs cut-game logits.
+
+    Raises
+    ------
+    click.ClickException
+        If a model or its saved predictions are missing, or the gate fails.
+    """
+    from latent_trainer.evaluation.architectures import (
+        game_weights,
+        weighted_auc,
+        weighted_ece,
+    )
+    from latent_trainer.evaluation.tail import (
+        count_within,
+        head_gap,
+        share_bins,
+        tail_mask,
+    )
+
+    if row not in ABLATIONS:
+        raise click.ClickException(f"unknown row {row!r}")
+    hpo = OUTPUT_DIR / "hpo"
+    experiments = {"A1": baseline, row: ablation_name(baseline, row)}
+    present = {}
+    for name, experiment in experiments.items():
+        results = hpo / experiment / "final_results.json"
+        if not results.exists():
+            raise click.ClickException(f"{results} missing; train {name} first")
+        present[name] = results
+    bundle = load_event_cache(cache)
+    for results in present.values():
+        _check_data(results, cache, splits, bundle)
+    manifest = SplitManifest.load(splits)
+    series_of = {
+        ref.replay_id: ref.series or ref.replay_id for ref in manifest.refs("val")
+    }
+    replay_ids = list(bundle.split_ids["val"])
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    # Whole-game predictions; the gate checks them against the cut ones.
+    frames: dict[str, list[pd.DataFrame]] = {}
+    gates: dict[str, dict[int, float]] = {}
+    checkpoints: dict[str, dict[int, str]] = {}
+    slice_ticks_seen = set()
+    for name, results in present.items():
+        final = json.loads(results.read_text())
+        frames[name], gates[name], checkpoints[name] = [], {}, {}
+        for run in final["runs"]:
+            seed = int(run["seed"])
+            saved_dir = (
+                OUTPUT_DIR / "eval" / experiments[name] / "val_arch" / f"s{seed}"
+            )
+            info_path = saved_dir / "run.json"
+            if not info_path.exists():
+                raise click.ClickException(
+                    f"{saved_dir} missing; run compare-architectures first"
+                )
+            if json.loads(info_path.read_text())["checkpoint"] != str(
+                run["checkpoint"]
+            ):
+                raise click.ClickException(f"{saved_dir} is from another checkpoint")
+            model = load_event_model(run["checkpoint"], device)
+            slice_ticks_seen.add(int(model.hparams["data_config"]["slice_ticks"]))
+            full = predict_ticks(
+                model, bundle.val, replay_ids, device, drop_tail_frac=0.0
+            )
+            gap = head_gap(full, pd.read_parquet(saved_dir / "ticks.parquet"))
+            click.echo(f"{name} seed {seed}: {len(full)} ticks, head gap {gap:.2e}")
+            if gap > tolerance:
+                raise click.ClickException(
+                    f"Gate failed: {name} seed {seed} logits differ by {gap:.2e} "
+                    "on the kept ticks"
+                )
+            gates[name][seed] = gap
+            checkpoints[name][seed] = str(run["checkpoint"])
+            frames[name].append(full.assign(seed=seed))
+            del model
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+    if len(slice_ticks_seen) != 1:
+        raise click.ClickException(
+            f"models slice games differently: {slice_ticks_seen}"
+        )
+    slice_ticks = slice_ticks_seen.pop()
+
+    # Align every seed of both rows on the same (game, tick) rows.
+    order = list(frames)
+    flat = align([frame for name in order for frame in frames[name]])
+    position = 0
+    for name in order:
+        n = len(frames[name])
+        frames[name] = flat[position : position + n]
+        position += n
+    reference = frames["A1"][0]
+    dataset = EventSequenceDataset(
+        bundle.val, slice_ticks=slice_ticks, drop_tail_frac=EVAL_TAIL_FRAC
+    )
+    keep = {
+        replay_ids[int(r)]: int(dataset.keep_slices[int(r)])
+        for r in range(len(replay_ids))
+    }
+    tail = tail_mask(reference, keep, slice_ticks)
+    bins = share_bins(reference, n_bins)
+    # The last kept tick of each game (where the cut evaluation ends):
+    tick = reference["tick"].to_numpy()
+    kept_slices = reference["replay_id"].map(keep).to_numpy()
+    kept_last = ~tail & (tick == kept_slices * slice_ticks - 1)
+    final_tick = reference["is_last"].to_numpy()
+    series = reference["replay_id"].map(series_of).to_numpy()
+    parts = {"head": ~tail, "tail": tail} | {
+        f"share_{b}": bins == b for b in range(n_bins)
+    }
+
+    def metrics(frame: pd.DataFrame) -> dict[str, float]:
+        """
+        AUC and ECE of one seed on each part, and AUC at two ticks.
+
+        Parameters
+        ----------
+        frame : pd.DataFrame
+            Aligned whole-game predictions of one seed.
+
+        Returns
+        -------
+        dict[str, float]
+            ``auc_<part>``, ``ece_<part>``, ``auc_final``, ``auc_kept_last``.
+        """
+        out = {}
+        for part, mask in parts.items():
+            sub = count_within(frame[mask])
+            labels, logits = sub["label"].to_numpy(), sub["logit"].to_numpy(float)
+            weights = game_weights(sub)
+            out[f"auc_{part}"] = weighted_auc(labels, logits, weights)
+            out[f"ece_{part}"] = weighted_ece(labels, logits, weights)
+        for name, mask in (("final", final_tick), ("kept_last", kept_last)):
+            sub = frame[mask]
+            out[f"auc_{name}"] = auc(sub["label"].to_numpy(), sub["logit"].to_numpy())
+        return out
+
+    per_seed = pd.DataFrame(
+        [
+            {"row": name, "seed": int(frame["seed"].iloc[0])} | metrics(frame)
+            for name in order
+            for frame in frames[name]
+        ]
+    )
+    # Row minus baseline per part, both on the same resampled series:
+    diff_rows = []
+    for part, mask in parts.items():
+        subsets = {
+            name: [count_within(f[mask]) for f in frames[name]] for name in order
+        }
+        diff = seed_mean_difference(subsets[row], subsets["A1"], series[mask], n_boot)
+        record: dict = {"part": part, "n_ticks": int(mask.sum())}
+        record["n_games"] = int(reference.loc[mask, "replay_id"].nunique())
+        for metric, short in (("auc_all", "auc"), ("ece_all", "ece")):
+            value, low, high = diff[metric]
+            record |= {
+                f"{short}_diff": value,
+                f"{short}_low": low,
+                f"{short}_high": high,
+            }
+        diff_rows.append(record)
+    diff_table = pd.DataFrame(diff_rows)
+
+    long = per_seed.melt(id_vars=["row", "seed"], var_name="metric")
+    means = (
+        long.groupby(["row", "metric"], sort=False)["value"]
+        .agg(["mean", "std"])
+        .reset_index()
+    )
+    is_share = means["metric"].str.contains("share_")
+    tail_table = means[~is_share]
+    share_table = means[is_share].copy()
+    share_table[["kind", "bin"]] = share_table["metric"].str.extract(
+        r"(auc|ece)_share_(\d+)"
+    )
+    share_table["bin"] = share_table["bin"].astype(int)
+    share_table["share_from"] = share_table["bin"] / n_bins
+    share_table["share_to"] = (share_table["bin"] + 1) / n_bins
+
+    out_dir = OUTPUT_DIR / "eval" / "tail_cut_val"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    per_seed.to_csv(out_dir / "per_seed.csv", index=False)
+    tail_table.to_csv(out_dir / "tail.csv", index=False)
+    share_table.drop(columns="metric").to_csv(out_dir / "share_curve.csv", index=False)
+    diff_table.to_csv(out_dir / "diff.csv", index=False)
+    provenance = run_provenance(0, "", file_sha256(cache), cache)
+    (out_dir / "run_info.json").write_text(
+        json.dumps(
+            {
+                "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "split": "val",
+                "experiments": experiments,
+                "checkpoints": checkpoints,
+                "cut": EVAL_TAIL_FRAC,
+                "slice_ticks": slice_ticks,
+                "n_bins": n_bins,
+                "n_boot": n_boot,
+                "bootstrap": "series of games, seed 0 (seed_mean_difference)",
+                "tolerance": tolerance,
+                "head_gap": gates,
+                "n_ticks": int(len(reference)),
+                "n_tail_ticks": int(tail.sum()),
+                "cache_sha256": provenance["prov_cache_sha256"],
+                "git_commit": provenance["prov_git_commit"],
+                "git_dirty": provenance["prov_git_dirty"],
+            },
+            indent=2,
+        )
+    )
+    with pd.option_context("display.width", 200, "display.max_columns", 20):
+        click.echo("\nSeed means:")
+        click.echo(tail_table.round(4).to_string(index=False))
+        click.echo(f"\n{row} minus A1 (95% interval over series):")
+        click.echo(diff_table.round(4).to_string(index=False))
+    click.echo(f"Done. Outputs in {out_dir}/")
+
+
 @cli.command("test-flat")
 @click.option(
     "--results",

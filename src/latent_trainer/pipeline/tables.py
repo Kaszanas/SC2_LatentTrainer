@@ -97,6 +97,9 @@ PAPER_TABLES = (
     ("Part D: advice vs trivial", "{exp}/advice_content_val/d4_vs_trivial.csv"),
     ("Part D: advice beyond A", "{exp}/advice_content_val/d5_residual.csv"),
     ("Part D: step rankings", "{exp}/advice_content_val/d6_step_rankings.csv"),
+    ("Part E: tail cut, seed means", "tail_cut_val/tail.csv"),
+    ("Part E: AUC per share of the game", "tail_cut_val/share_curve.csv"),
+    ("Part E: no cut minus cut", "tail_cut_val/diff.csv"),
 )
 
 

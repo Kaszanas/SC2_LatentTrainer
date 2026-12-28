@@ -30,7 +30,8 @@ ALL_GROUPS = GROUPS[:-1]
 OTHER_SEEDS = 4
 # GPU share a row needs at least. Peak of one training step on the 16
 # longest training games (2026-12-05): A1, A3 and J 4.4 GiB, A4 11.1 GiB.
-ROW_GPU_SHARE = {"A4": 0.5}
+# Rows needing more VRAM per seed: A4's attention, T0's whole games.
+ROW_GPU_SHARE = {"A4": 0.5, "T0": 0.5}
 
 TRAIN = "latent_trainer"
 FEATURES = "latent_trainer.features"
@@ -475,6 +476,21 @@ def _compare_architectures(ctx: Context) -> list[Step]:
     """
     args: tuple[str, ...] = ("compare-architectures", "--baseline", ctx.experiment)
     return [Run(EVALUATION, (*args, "--rows", ",".join(ctx.rows), *_io(ctx)))]
+
+
+def _tail_cut(ctx: Context) -> list[Step]:
+    """
+    Score the baseline and the no-cut row (T0) on whole games.
+
+    Parameters
+    ----------
+    ctx : Context
+        Paths and settings.
+    """
+    if "T0" not in ctx.rows:
+        return []
+    args: tuple[str, ...] = ("tail-cut", "--baseline", ctx.experiment)
+    return [Run(EVALUATION, (*args, *_io(ctx)))]
 
 
 def _served(ctx: Context) -> tuple[str, tuple[str, ...]]:
@@ -1072,6 +1088,7 @@ def all_stages(rows: tuple[str, ...] = tuple(ABLATIONS)) -> list[Stage]:
     stages += [Stage(f"probes_{row}", "architecture", _row_probes(row)) for row in rows]
     stages += [
         Stage("compare_architectures", "architecture", _compare_architectures),
+        Stage("tail_cut", "architecture", _tail_cut),
         Stage("selected_probes", "served", _selected_probes),
         Stage("tail_check", "served", _tail_check),
         Stage("interpret_val", "served", _interpret("val")),

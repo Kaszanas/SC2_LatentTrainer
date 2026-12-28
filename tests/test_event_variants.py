@@ -171,4 +171,7 @@ def test_ablation_config_copies_the_baseline_with_one_change(tmp_path):
     assert prepare_ablation(base, row, "A4")["params"] == written["params"]
     with pytest.raises(ValueError, match="different"):
         prepare_ablation(base, row, "A0")
-    assert set(ABLATIONS) == {"A0", "A2", "A3", "A4", "J", "D", "T15", "Tc"}
+    assert set(ABLATIONS) == {"A0", "A2", "A3", "A4", "J", "D", "T15", "Tc", "T0"}
+    # T0 trains on the game ends and may never be served:
+    assert ABLATIONS["T0"]["config"] == {"drop_tail_frac": 0.0}
+    assert ABLATIONS["T0"]["servable"] is False

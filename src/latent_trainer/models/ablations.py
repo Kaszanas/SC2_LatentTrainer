@@ -10,11 +10,12 @@ so every evaluation command reads it like the baseline.
   A3 several pooling queries, A4 self-attention within the tick, J
   cross-player attention (comparison only: its latent describes the pair).
 * Secondary (3 seeds): D adversary also on ``mu``, T15 a 15% tail, Tc
-  training games cut at the loser's measured collapse.
+  training games cut at the loser's measured collapse, T0 no tail cut.
 
 ``servable`` says whether a row may replace the served model: J may not,
 because its latent mixes in the opponent, so own-latent traversal is no
-longer the player's own change.
+longer the player's own change; T0 may not, because it trains on the game
+ends the cut exists to keep out.
 """
 
 from __future__ import annotations
@@ -79,6 +80,13 @@ ABLATIONS: dict[str, dict] = {
         "config": {"tail_mode": "collapse"},
         "seeds": 3,
         "servable": True,
+    },
+    "T0": {
+        "label": "no tail cut",
+        "params": {},
+        "config": {"drop_tail_frac": 0.0},
+        "seeds": 3,
+        "servable": False,
     },
 }
 
